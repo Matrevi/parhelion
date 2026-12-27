@@ -537,3 +537,17 @@ def test_preflight_excludes_readonly_harness_files_but_scans_editable_sources(tm
     bad_header = health.check_preflight(ws, "Op", sha_bad_header)
     assert any(v["code"] == "KERNEL_PREFLIGHT_BLOCK" and v["rule_id"] == "CANN9_BANNED_OPS" and v["file"] == "helper.h"
                for v in bad_header)
+
+
+def test_static_preflight_linear_time_on_large_masked_comments():
+    import time
+    from scheduler import static_preflight
+
+    # Previously caused catastrophic regex backtracking in `_FUNCTION`.
+    pad = ("// " + "word " * 80 + "\n") * 600
+    src = pad + "void run_kernel() const noexcept(true) {\n    k<<<1, nullptr>>>();\n    k<<<1, nullptr>>>();\n}\n"
+    t0 = time.monotonic()
+    findings = static_preflight.builtin_checks({"kernel.asc": src})
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert elapsed_ms < 500.0, f"static_preflight took {elapsed_ms:.1f}ms"
+    assert any(f["rule_id"] == "RULE12_MULTI_LAUNCH" for f in findings)

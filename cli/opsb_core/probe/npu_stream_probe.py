@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# OPSB_STREAM_PROBE_V7
+# OPSB_STREAM_PROBE_V8
 """Persistent, strictly read-only DCMI ctypes + /proc NPU telemetry stream probe.
 
 Deployed to `~/.opsb/npu_stream_probe.py` on the remote Accel NPU host.
@@ -818,8 +818,7 @@ def _known_lock_inodes() -> tuple[dict[tuple[int, int], str], dict[int, str]]:
     work_root = pathlib.Path(_effective_work_root())
     work_prefix = device_text("work_prefix")
     candidates = [
-        work_root / f"{work_prefix}-device0.lock",
-        work_root / f"{work_prefix}-device1.lock",
+        *[work_root / f"{work_prefix}-device{idx}.lock" for idx in range(8)],
         work_root / f"{work_prefix}-validation.lock",
     ]
     candidates.extend((pathlib.Path.home() / ".opsb" / "sim_slots").glob("slot-*.lock"))
@@ -1256,13 +1255,22 @@ class StreamProbeSession:
         cpu = self._read_cpu_and_load_mem()
         mem = read_memory()
 
-        die_session: dict[str, Any] = {}
+        die_sessions: dict[int, dict[str, Any]] = {}
         sess_file = self.opsb_home / "die_session.json"
         if sess_file.is_file():
             try:
-                die_session = json.loads(sess_file.read_text(encoding="utf-8")) or {}
+                ds = json.loads(sess_file.read_text(encoding="utf-8")) or {}
+                if isinstance(ds, dict):
+                    die_sessions[int(ds.get("die", 0))] = ds
             except Exception:
-                die_session = {}
+                pass
+        for sf in sorted(self.opsb_home.glob("die_session_*.json")):
+            try:
+                ds = json.loads(sf.read_text(encoding="utf-8")) or {}
+                if isinstance(ds, dict):
+                    die_sessions[int(ds.get("die", 0))] = ds
+            except Exception:
+                continue
 
         raw_cpu_builds: list[dict[str, Any]] = []
         cpu_builds_dir = self.opsb_home / "cpu_builds"
@@ -1284,8 +1292,9 @@ class StreamProbeSession:
 
         locks = read_locks_procfs()
         hint_pids: set[int] = {int(lk["pid"]) for lk in locks}
-        if die_session.get("pid"):
-            hint_pids.add(int(die_session["pid"]))
+        for ds in die_sessions.values():
+            if ds.get("pid"):
+                hint_pids.add(int(ds["pid"]))
         for bd in raw_cpu_builds:
             if bd.get("pid"):
                 hint_pids.add(int(bd["pid"]))
@@ -1352,9 +1361,10 @@ class StreamProbeSession:
 
         tasks: list[dict[str, Any]] = []
         die_locks_info: list[dict[str, Any]] = []
-        max_dies = max(1, len(npu.get("devices", [])))
+        max_dies = max(1, len(npu.get("devices", [])), (max(die_holders.keys()) + 1) if die_holders else 1)
         for die_idx in range(max_dies):
             h_pid = die_holders.get(die_idx)
+            die_session = die_sessions.get(die_idx) or {}
             if h_pid is not None and h_pid in procs:
                 tree = holder_trees.get(die_idx, [h_pid])
                 prob, sha = infer_problem_and_sha(tree, procs)

@@ -85,12 +85,12 @@ def probe_budget(workspace: pathlib.Path, title: str, config: Any, outcomes: lis
             "window_start": start.isoformat()}
 
 
-def passed_draws(estimator: Any, title: str, sha: str,
-                 as_of: datetime.datetime | None = None) -> list[tuple[datetime.datetime | None, float]]:
-    """This problem's Pass receipts of one SHA with a positive official score, in file order."""
+def _passed_rows(estimator: Any, title: str, sha: str,
+                 as_of: datetime.datetime | None = None) -> list[tuple[datetime.datetime | None, float, dict[str, Any]]]:
+    """This problem's Pass receipt rows of one SHA with a positive official score, in file order."""
     from . import receipts
     short = _short(sha)
-    out: list[tuple[datetime.datetime | None, float]] = []
+    out: list[tuple[datetime.datetime | None, float, dict[str, Any]]] = []
     for row in estimator.outcomes:
         if str(row.get("title") or "") != title or row.get("status") != "Pass":
             continue
@@ -103,23 +103,37 @@ def passed_draws(estimator: Any, title: str, sha: str,
         when = _stamp(row)
         if as_of is not None and when is not None and when >= as_of:
             continue
-        out.append((when, float(score)))
+        out.append((when, float(score), row))
     return out
+
+
+def passed_draws(estimator: Any, title: str, sha: str,
+                 as_of: datetime.datetime | None = None) -> list[tuple[datetime.datetime | None, float]]:
+    """This problem's Pass receipts of one SHA with a positive official score, in file order."""
+    return [(when, score) for when, score, _ in _passed_rows(estimator, title, sha, as_of=as_of)]
 
 
 def restore_price(estimator: Any, ledger: Any, title: str, sha: str,
                   as_of: datetime.datetime | None = None, workspace: pathlib.Path | None = None) -> dict[str, Any]:
     """Price a rollback: mean contemporary score of the SHA's Pass draws, plus measured sigma."""
-    with_draws = passed_draws(estimator, title, sha, as_of=as_of)
-    if not with_draws:
+    with_rows = _passed_rows(estimator, title, sha, as_of=as_of)
+    if not with_rows:
         return {"applicable": False, "draws": 0, "reason": "no online Pass receipt for this SHA"}
     from .estimator import ScoreEstimator, _parse_iso
     anchor = _parse_iso(getattr(ledger, "active_judged_at", None)) if ledger.current_score > 0 else None
     anchor = anchor or _now(as_of)
     gamma = float(getattr(ledger, "decay_factor_gamma", 1.0) or 1.0)
+    disc_ctx = (
+        estimator._discount_context(title, estimator._filtered_outcomes(title, as_of=as_of), as_of=as_of)
+        if hasattr(estimator, "_discount_context") and hasattr(estimator, "_filtered_outcomes")
+        else None
+    )
     draws = []
-    for when, score in with_draws:
-        contemp = ScoreEstimator.discount_draw_to_contemporary(score, when, gamma, anchor)
+    for when, score, row in with_rows:
+        if hasattr(estimator, "discount_receipt") and disc_ctx is not None:
+            contemp = estimator.discount_receipt(title, row, gamma, anchor, as_of=as_of, ctx=disc_ctx)
+        else:
+            contemp = ScoreEstimator.discount_draw_to_contemporary(score, when, gamma, anchor)
         draws.append({"at": when.isoformat() if when else None, "score": round(score, 2),
                       "contemporary": round(contemp, 2)})
     expected = round(sum(d["contemporary"] for d in draws) / len(draws), 2)

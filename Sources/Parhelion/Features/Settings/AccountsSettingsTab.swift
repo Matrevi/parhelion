@@ -16,6 +16,7 @@ struct AccountsSettingsTab: View {
     @UIState private var captchaCode = ""
     @UIState private var cjFeedback: String? = nil
     @UIState private var judgeBusy = false
+    @UIState private var togglingSlotIds: Set<String> = []
 
     @UIState private var gcToken = ""
     @UIState private var gcFeedback: String? = nil
@@ -71,6 +72,7 @@ struct AccountsSettingsTab: View {
             lang: lang,
             captainSelected: contest.map { $0.captainAccountId == slot.id },
             actionsBusy: judgeBusy,
+            toggleBusy: togglingSlotIds.contains(slot.id),
             onQuickRefresh: { refreshJudgeAccount($0) },
             onSelectForRelogin: { selectForRelogin($0) },
             onForgetPassword: { slot in
@@ -78,21 +80,21 @@ struct AccountsSettingsTab: View {
             },
             onSetCaptain: {
                 guard let contest else { return }
-                runJudgeAction {
+                let previousCaptain = contest.captainAccountId
+                store.applyCaptainAccount(slot.id)
+                runJudgeAction(invalidateScope: nil, {
                     try await store.repository.setCaptain(id: slot.id, workspace: contest.workspace)
-                    return (true, "")
-                }
+                    return JudgeAuthActionResult(ok: true, message: "", accounts: nil)
+                }, onFailure: {
+                    if let previousCaptain { store.applyCaptainAccount(previousCaptain) }
+                })
             },
             onSetEnabled: { enabled in
-                runJudgeAction {
-                    try await store.repository.toggleJudgeAccount(id: slot.id, enabled: enabled)
-                    return (true, "")
-                }
+                toggleSlotEnabled(slot, enabled: enabled)
             },
             onRemove: {
                 runJudgeAction({
                     try await store.repository.removeJudgeAccount(id: slot.id)
-                    return (true, "")
                 }, onSuccess: {
                     if cjTargetSlot == slot.id { selectForRelogin(nil) }
                 })
@@ -174,7 +176,6 @@ struct AccountsSettingsTab: View {
                     Button(lang.tr("清除主会话", "Clear Primary")) {
                         runJudgeAction {
                             try await store.repository.logoutJudge()
-                            return (true, "")
                         }
                     }
                     .buttonStyle(.bordered)
@@ -237,25 +238,67 @@ struct AccountsSettingsTab: View {
         })
     }
 
+    private func toggleSlotEnabled(_ slot: JudgeAccountSlot, enabled: Bool) {
+        let previousEnabled = slot.enabled
+        guard enabled != previousEnabled, !togglingSlotIds.contains(slot.id) else { return }
+        togglingSlotIds.insert(slot.id)
+        cjFeedback = nil
+        store.setJudgeAccountEnabledOptimistic(id: slot.id, enabled: enabled)
+        let ws = store.selectedWorkspace
+        Task {
+            defer { togglingSlotIds.remove(slot.id) }
+            do {
+                let res = try await store.repository.toggleJudgeAccount(id: slot.id, enabled: enabled)
+                store.finishJudgeAccountToggle(
+                    id: slot.id,
+                    targetEnabled: enabled,
+                    resultAccounts: res.accounts,
+                    failed: !res.ok,
+                    previousEnabled: previousEnabled
+                )
+                if !res.ok && !res.message.isEmpty {
+                    cjFeedback = res.message
+                }
+            } catch {
+                store.finishJudgeAccountToggle(
+                    id: slot.id,
+                    targetEnabled: enabled,
+                    resultAccounts: nil,
+                    failed: true,
+                    previousEnabled: previousEnabled
+                )
+                cjFeedback = error.localizedDescription
+            }
+            await store.daemonClient.invalidate(workspace: ws, scope: "auth")
+        }
+    }
+
     private func runJudgeAction(
-        _ action: @escaping () async throws -> (Bool, String),
+        invalidateScope: String? = "auth",
+        _ action: @escaping () async throws -> JudgeAuthActionResult,
         onSuccess: @escaping () -> Void = {},
         onFailure: @escaping () -> Void = {}
     ) {
         judgeBusy = true
         cjFeedback = nil
+        let ws = store.selectedWorkspace
         Task {
             defer { judgeBusy = false }
             do {
-                let (ok, message) = try await action()
-                cjFeedback = message
-                if ok { onSuccess() } else { onFailure() }
+                let res = try await action()
+                if let accounts = res.accounts {
+                    store.applyJudgeAccounts(accounts)
+                }
+                cjFeedback = res.message
+                if res.ok { onSuccess() } else { onFailure() }
             } catch {
                 cjFeedback = error.localizedDescription
                 onFailure()
             }
-            await store.daemonClient.invalidate(workspace: store.selectedWorkspace)
-            await store.refreshLocal(force: true)
+            await store.daemonClient.invalidate(workspace: ws, scope: invalidateScope)
+            if invalidateScope == nil {
+                await store.refreshLocal(force: true)
+            }
         }
     }
 

@@ -11,7 +11,14 @@ from pathlib import Path
 from .parhelion_paths import atomic_write_json
 
 NO_CPU_HOST = "No CPU host configured in cpu_ssh_hosts; add one via opsb ssh pool --cpu --add <alias>"
-SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
+SSH_OPTIONS = (
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=10",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=3",
+    "-o", "TCPKeepAlive=yes",
+    "-o", "ConnectionAttempts=2",
+)
 REMOTE_SIM = r"""
 set -e
 work=$(mktemp -d)

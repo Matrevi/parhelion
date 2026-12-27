@@ -15,7 +15,14 @@ from .cannlab_core import (
     account_cannlab_dir, environment_compute_spec, file_lock, get_account, load_accounts,
     parhelion_home, run_cannlab, status_name,
 )
-from .ssh_service import parse_ssh_hosts, upsert_ssh_config_block
+from .ssh_service import (
+    list_managed_ssh_aliases,
+    parse_ssh_hosts,
+    remove_ssh_config_block,
+    upsert_ssh_config_block,
+)
+
+_MANAGED_TUNNEL_ALIAS_RE = re.compile(r"^(?:npu|cpu)\d*$", re.IGNORECASE)
 
 
 def _parse_port_forward_cmd(cmd: list[str] | None) -> int | None:
@@ -59,20 +66,67 @@ def is_port_free(port: int) -> bool:
             return False
 
 
+def _active_tunnel_ports(*, runner: Callable[..., dict[str, Any]] = run_cannlab) -> set[int]:
+    ports: set[int] = set()
+    for a in load_accounts():
+        for fw in list_port_forwards(a, runner=runner):
+            if fw.get("local_port"):
+                ports.add(int(fw["local_port"]))
+    return ports
+
+
+def prune_stale_tunnel_hosts(
+    cfg: dict[str, Any],
+    *,
+    active_ports: set[int] | None = None,
+    port_free_fn: Callable[[int], bool] = is_port_free,
+    runner: Callable[..., dict[str, Any]] = run_cannlab,
+) -> list[str]:
+    """Remove dead Parhelion-managed localhost `npu*`/`cpu*` SSH blocks so old aliases and ports recycle.
+
+    Never touches active pool/primary hosts, external custom hosts, hand-written `~/.ssh/config`
+    entries, or any localhost port that still has a running tunnel or listening socket.
+    """
+    managed = {a.lower() for a in list_managed_ssh_aliases()}
+    if not managed:
+        return []
+    live_ports = _active_tunnel_ports(runner=runner) if active_ports is None else set(active_ports)
+    protected = {name.lower() for name in device_hosts(cfg)} | {name.lower() for name in cpu_hosts(cfg)}
+    custom = {
+        str(h.get("alias") or "").strip().lower()
+        for h in (cfg.get("custom_ssh_hosts") or [])
+        if isinstance(h, dict) and h.get("alias")
+    }
+    pruned: list[str] = []
+    for h in parse_ssh_hosts(cfg)["hosts"]:
+        alias = str(h.get("alias") or "").strip()
+        low = alias.lower()
+        if not alias or low not in managed or low in protected or low in custom:
+            continue
+        if not _MANAGED_TUNNEL_ALIAS_RE.fullmatch(alias):
+            continue
+        if h.get("hostname") not in ("127.0.0.1", "localhost"):
+            continue
+        port = int(h.get("port") or 0)
+        if port > 0 and (port in live_ports or not port_free_fn(port)):
+            continue
+        flush_ssh_control_master(alias)
+        if remove_ssh_config_block(alias):
+            pruned.append(alias)
+    return pruned
+
+
 def pick_local_port(
     account: dict[str, Any],
     *,
     preferred: int = 0,
     port_free_fn: Callable[[int], bool] = is_port_free,
     runner: Callable[..., dict[str, Any]] = run_cannlab,
+    active_ports: set[int] | None = None,
 ) -> int:
     if preferred > 0 and port_free_fn(preferred):
         return preferred
-    used_ports: set[int] = set()
-    for a in load_accounts():
-        for fw in list_port_forwards(a, runner=runner):
-            if fw.get("local_port"):
-                used_ports.add(int(fw["local_port"]))
+    used_ports = _active_tunnel_ports(runner=runner) if active_ports is None else set(active_ports)
     for h in parse_ssh_hosts(ConfigRepository.load())["hosts"]:
         if h.get("hostname") in ("127.0.0.1", "localhost") and h.get("port"):
             used_ports.add(int(h["port"]))
@@ -224,6 +278,7 @@ def _write_tunnel_host(
         "identity_files": keys,
         "identities_only": True,
         "strict_host_key_checking": "accept-new",
+        "server_alive_interval": 30,
     })
     flush_ssh_control_master(host_alias)
 
@@ -270,6 +325,14 @@ def connect_environment(
     activate = activate or set_primary
     with file_lock(parhelion_home() / "cannlab-tunnels.lock"):
         cfg = ConfigRepository.load()
+        acct_forwards = list_port_forwards(acct, runner=runner)
+        active_ports = _active_tunnel_ports(runner=runner)
+        pruned_aliases = prune_stale_tunnel_hosts(
+            cfg,
+            active_ports=active_ports,
+            port_free_fn=port_free_fn,
+            runner=runner,
+        )
         existing_hosts = parse_ssh_hosts(cfg)["hosts"]
         protected = {name.lower() for name in device_hosts(cfg)}
         local_hosts = [h for h in existing_hosts if h.get("hostname") in ("127.0.0.1", "localhost")]
@@ -278,12 +341,18 @@ def connect_environment(
         if ssh_only and any(h["alias"].lower() in protected and h["port"] == local_port for h in local_hosts):
             local_port = 0
 
-        existing = next((f for f in list_port_forwards(acct, runner=runner) if f["env_id"] == env_id), None)
+        existing = next((f for f in acct_forwards if f["env_id"] == env_id), None)
         if existing and existing.get("local_port"):
             chosen_port = int(existing["local_port"])
             op_id = existing["id"]
         else:
-            chosen_port = pick_local_port(acct, preferred=local_port, port_free_fn=port_free_fn, runner=runner)
+            chosen_port = pick_local_port(
+                acct,
+                preferred=local_port,
+                port_free_fn=port_free_fn,
+                runner=runner,
+                active_ports=active_ports,
+            )
             pf = runner(
                 acct,
                 ["port-forward", "--background", "--no-start", "--local-port", str(chosen_port), env_id, "22"],
@@ -348,6 +417,7 @@ def connect_environment(
             "active_host": cfg.get("npu_ssh_host", "npu"),
             "pool": device_hosts(cfg),
             "cpu_pool": cpu_hosts(cfg),
+            **({"pruned_aliases": pruned_aliases} if pruned_aliases else {}),
         }
 
 
@@ -356,14 +426,38 @@ def disconnect_environment(account_id: str, env_id: str, *, runner: Callable[...
     if acct is None:
         return {"ok": False, "error": f"未找到账号: {account_id}"}
     with file_lock(parhelion_home() / "cannlab-tunnels.lock"):
+        cfg = ConfigRepository.load()
         forwards = [f for f in list_port_forwards(acct, runner=runner) if f["env_id"] == env_id]
-        hosts = parse_ssh_hosts(ConfigRepository.load())["hosts"]
+        hosts = parse_ssh_hosts(cfg)["hosts"]
+        managed = {a.lower() for a in list_managed_ssh_aliases()}
+        primary = str(cfg.get("npu_ssh_host") or "npu").strip().lower()
         cancelled: list[str] = []
+        removed_aliases: list[str] = []
+        cfg_dirty = False
         for fw in forwards:
             res = runner(acct, ["operation", "cancel", fw["id"]], timeout=10.0)
             if res["ok"]:
                 cancelled.append(fw["id"])
                 for host in hosts:
                     if host.get("hostname") in ("127.0.0.1", "localhost") and host.get("port") == fw["local_port"]:
-                        flush_ssh_control_master(host["alias"])
-        return {"ok": True, "account_id": account_id, "env_id": env_id, "cancelled": cancelled}
+                        alias = str(host["alias"])
+                        flush_ssh_control_master(alias)
+                        low = alias.lower()
+                        if low in managed and _MANAGED_TUNNEL_ALIAS_RE.fullmatch(alias) and low != primary:
+                            if remove_ssh_config_block(alias):
+                                removed_aliases.append(alias)
+                            if alias in device_hosts(cfg):
+                                set_pool(cfg, [h for h in device_hosts(cfg) if h != alias])
+                                cfg_dirty = True
+                            if alias in cpu_hosts(cfg):
+                                set_cpu_pool(cfg, [h for h in cpu_hosts(cfg) if h != alias])
+                                cfg_dirty = True
+        if cfg_dirty:
+            ConfigRepository.save(cfg)
+        return {
+            "ok": True,
+            "account_id": account_id,
+            "env_id": env_id,
+            "cancelled": cancelled,
+            "removed_aliases": removed_aliases,
+        }

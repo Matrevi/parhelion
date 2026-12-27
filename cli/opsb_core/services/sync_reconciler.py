@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -447,6 +448,18 @@ def reconcile_sync_errors(
     return reconciled
 
 
+_LAST_ASYNC_SCAN: dict[Path, tuple[tuple[int, int], float]] = {}
+_ASYNC_SCAN_COOLDOWN_SEC = 15.0
+
+
+def _outcome_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = os.stat(path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0)
+
+
 def reconcile_sync_errors_async(
     workspace: Path,
     *,
@@ -457,24 +470,29 @@ def reconcile_sync_errors_async(
     if os.environ.get("OPSB_DISABLE_SYNC_RECONCILE") == "1":
         return False
     ws = workspace.expanduser().resolve()
-    candidates = find_reconcile_candidates(ws, read_jsonl(ws / "results" / "submit-queue-outcome.jsonl"))
-    if not candidates or not any(
-        read_ttl_cache(
-            f"sync_reconcile_{str(c.get('submission_id') or '')[:12]}",
-            ttl_sec=_effective_ttl(c, ttl_sec),
-            fingerprint=str(c.get("submission_id") or ""),
-        ) is None
-        for c in candidates
-    ):
-        return False
-
+    out_sig = _outcome_sig(ws / "results" / "submit-queue-outcome.jsonl")
+    now = time.monotonic()
     with _RECONCILE_LOCK:
         if ws in _ACTIVE_WORKSPACES:
             return False
+        prev = _LAST_ASYNC_SCAN.get(ws)
+        if prev is not None and prev[0] == out_sig and (now - prev[1]) < _ASYNC_SCAN_COOLDOWN_SEC:
+            return False
+        _LAST_ASYNC_SCAN[ws] = (out_sig, now)
         _ACTIVE_WORKSPACES.add(ws)
 
     def _worker() -> None:
         try:
+            candidates = find_reconcile_candidates(ws, read_jsonl(ws / "results" / "submit-queue-outcome.jsonl"))
+            if not candidates or not any(
+                read_ttl_cache(
+                    f"sync_reconcile_{str(c.get('submission_id') or '')[:12]}",
+                    ttl_sec=_effective_ttl(c, ttl_sec),
+                    fingerprint=str(c.get("submission_id") or ""),
+                ) is None
+                for c in candidates
+            ):
+                return
             lock_f = CACHE_DIR / f"sync_reconcile_{workspace_id(ws)}.lock"
             lock_f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with lock_f.open("a") as lf:

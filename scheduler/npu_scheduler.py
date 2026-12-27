@@ -600,41 +600,73 @@ class NpuTaskScheduler:
         self.npu_host = npu_host
         self.service_sec_map = self._learn_service_durations()
 
+    _SERVICE_DURATION_CACHE: dict[str, tuple[int, float]] = {}
+
     def _learn_service_durations(self) -> dict[str, float]:
         """Learn empirical non-queued Q1 service times from local results/<Title>/*/result.json."""
         durations = dict(MEDIAN_Q1_SERVICE_SEC_FALLBACK)
         for title in self.estimator.problems_meta:
-            samples: list[float] = []
             res_dir = self.workspace / "results" / title
-            if not res_dir.is_dir():
+            try:
+                dir_mtime = os.stat(res_dir).st_mtime_ns
+            except OSError:
                 continue
-            for rj in res_dir.glob("*/result.json"):
-                vlog = rj.parent / "validation.log"
-                if not vlog.is_file():
+            cache_key = str(res_dir)
+            cached = self._SERVICE_DURATION_CACHE.get(cache_key)
+            if cached is not None and cached[0] == dir_mtime:
+                durations[title] = cached[1]
+                continue
+            entries: list[tuple[float, str, str]] = []
+            try:
+                with os.scandir(res_dir) as scan:
+                    for ent in scan:
+                        if not ent.is_dir():
+                            continue
+                        rj_p = os.path.join(ent.path, "result.json")
+                        vlog_p = os.path.join(ent.path, "validation.log")
+                        try:
+                            st_r = os.stat(rj_p)
+                            if not os.path.isfile(vlog_p):
+                                continue
+                            entries.append((st_r.st_mtime, rj_p, vlog_p))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+            entries.sort(reverse=True)
+            samples: list[float] = []
+            for rj_mtime, rj_p, vlog_p in entries[:40]:
+                try:
+                    with open(rj_p, "r", encoding="utf-8") as rf:
+                        rj_data = json.load(rf)
+                except Exception:
+                    rj_data = {}
+                if rj_data.get("exit_code") not in (None, 0) or rj_data.get("fast_lane"):
                     continue
                 try:
-                    txt = vlog.read_text(errors="replace")
+                    with open(vlog_p, "r", encoding="utf-8", errors="replace") as vf:
+                        txt = vf.read()
                 except OSError:
                     continue
                 if "EXTENDED_PASSED" not in txt or "FAST_LANE=1" in txt:
                     continue
-                try:
-                    rj_data = json.loads(rj.read_text())
-                except Exception:
-                    rj_data = {}
                 if isinstance(rj_data.get("phase_b_die_sec"), (int, float)) and rj_data["phase_b_die_sec"] > 0:
                     samples.append(float(rj_data["phase_b_die_sec"]))
                     continue
                 if "Waiting for a free NPU die" in txt:
                     continue
-                st_v = vlog.stat()
-                st_r = rj.stat()
+                try:
+                    st_v = os.stat(vlog_p)
+                except OSError:
+                    continue
                 birth = getattr(st_v, "st_birthtime", st_v.st_ctime)
-                dt = st_r.st_mtime - birth
+                dt = rj_mtime - birth
                 if 10.0 <= dt <= 1800.0:
                     samples.append(dt)
             if len(samples) >= 2:
-                durations[title] = round(float(statistics.median(samples)), 1)
+                val = round(float(statistics.median(samples)), 1)
+                durations[title] = val
+                self._SERVICE_DURATION_CACHE[cache_key] = (dir_mtime, val)
         return durations
 
     def est_service_sec(self, title: str, fast: bool = False) -> float:

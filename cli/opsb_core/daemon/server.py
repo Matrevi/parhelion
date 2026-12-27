@@ -655,7 +655,11 @@ def _make_handler(runtime: OpsbDaemonRuntime, stop_event: threading.Event):
                 return
 
             if path == "/v1/invalidate":
-                etag = runtime.state_cache.invalidate(ws)
+                scope = str(body_obj.get("scope") or q.get("scope") or "").strip().lower()
+                if scope == "auth":
+                    etag = runtime.state_cache.refresh_auth(ws)
+                else:
+                    etag = runtime.state_cache.invalidate(ws)
                 runtime.notify_subscribers()
                 self._send_json(200, {"ok": True, "cold_etag": etag, "workspace": str(ws)})
                 return

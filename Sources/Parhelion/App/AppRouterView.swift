@@ -2,6 +2,7 @@ import SwiftUI
 
 enum NavigationRoute: String, CaseIterable, Identifiable {
     case contest
+    case leaderboard
     case npuMonitor
     case agentMesh
     case breakthroughs
@@ -11,7 +12,8 @@ enum NavigationRoute: String, CaseIterable, Identifiable {
 
     func title(_ lang: AppLanguage) -> String {
         switch self {
-        case .contest: return lang.tr("赛题与榜单", "Contest & Operators")
+        case .contest: return lang.tr("赛题总览", "Contest & Operators")
+        case .leaderboard: return lang.tr("排行榜", "Leaderboard")
         case .npuMonitor: return lang.tr("NPU 遥测与队列", "NPU & Task Queues")
         case .agentMesh: return lang.tr("Agent 协作流", "Agent Mesh")
         case .breakthroughs: return lang.tr("五元知识库", "5-Pillar KB")
@@ -21,7 +23,8 @@ enum NavigationRoute: String, CaseIterable, Identifiable {
 
     func caption(_ lang: AppLanguage) -> String {
         switch self {
-        case .contest: return lang.tr("实时总分 · 测例对标", "Leaderboard · Case Ratios")
+        case .contest: return lang.tr("实时总分 · 测例对标", "Scores · Case Ratios")
+        case .leaderboard: return lang.tr("队伍 · 学校 · 队员", "Teams · Schools · Members")
         case .npuMonitor: return lang.tr("示波遥测 · 提交与门禁", "Telemetry · Queue · Gate")
         case .agentMesh: return lang.tr("主控编排 · 跨 Harness 通信", "Orchestrator · MCP Flow")
         case .breakthroughs: return lang.tr("突破 · 积木 · 硬件 · 社区", "Breakthrough · Snippets · Hardware · Community")
@@ -32,6 +35,7 @@ enum NavigationRoute: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .contest: return "chart.bar.xaxis"
+        case .leaderboard: return "trophy.fill"
         case .npuMonitor: return "cpu.fill"
         case .agentMesh: return "point.3.connected.trianglepath.dotted"
         case .breakthroughs: return "sparkles.rectangle.stack.fill"
@@ -59,9 +63,12 @@ struct AppRouterView: View {
                     statusStrip(text: err, isError: true) { store.errorMessage = nil }
                 }
 
-                if store.snapshot != nil {
+                if let snap = store.snapshot {
                     switch route {
                     case .contest: ContestOverviewView()
+                    case .leaderboard:
+                        LeaderboardView(contest: snap.contest, lang: lang, automatic: store.pollIntervalSec > 0)
+                            .id([snap.contest.workspace, snap.contest.contestId, snap.contest.contestUrl])
                     case .npuMonitor: NpuMonitorView()
                     case .agentMesh: AgentMeshView()
                     case .breakthroughs: BreakthroughLibraryView()
@@ -230,6 +237,12 @@ struct AppRouterView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+            case .leaderboard:
+                if let rank = snap.contest.teamRank {
+                    Text("#\(rank)")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.secondary)
+                }
             case .npuMonitor:
                 NpuRouteBadgeView(fallbackCount: snap.npu.tasks.count)
             case .agentMesh:

@@ -1,6 +1,6 @@
 import Foundation
 
-struct CANNLabStatusResponse: Codable {
+struct CANNLabStatusResponse: Codable, Equatable {
     let ok: Bool
     let activeHost: String
     let pool: [String]
@@ -17,9 +17,19 @@ struct CANNLabStatusResponse: Codable {
         case externalSshHosts = "external_ssh_hosts"
         case generatedAt = "generated_at"
     }
+
+    static func == (lhs: CANNLabStatusResponse, rhs: CANNLabStatusResponse) -> Bool {
+        lhs.ok == rhs.ok
+            && lhs.activeHost == rhs.activeHost
+            && lhs.pool == rhs.pool
+            && lhs.cpuPool == rhs.cpuPool
+            && lhs.accounts == rhs.accounts
+            && lhs.polls == rhs.polls
+            && lhs.externalSshHosts == rhs.externalSshHosts
+    }
 }
 
-struct CANNLabAccount: Codable, Identifiable {
+struct CANNLabAccount: Codable, Identifiable, Equatable {
     let id: String
     let label: String
     let useSystemHome: Bool
@@ -46,7 +56,7 @@ struct CANNLabAccount: Codable, Identifiable {
     }
 }
 
-struct CANNLabLoginSession: Codable {
+struct CANNLabLoginSession: Codable, Equatable {
     let accountId: String
     let status: String
     let mode: String?
@@ -61,7 +71,7 @@ struct CANNLabLoginSession: Codable {
     }
 }
 
-struct CANNLabQuota: Codable {
+struct CANNLabQuota: Codable, Equatable {
     let quotaStatus: String
     let points: Double?
     let items: [CANNLabQuotaItem]
@@ -76,7 +86,7 @@ struct CANNLabQuota: Codable {
     }
 }
 
-struct CANNLabQuotaItem: Codable, Identifiable {
+struct CANNLabQuotaItem: Codable, Identifiable, Equatable {
     var id: String { key }
     let key: String
     let type: String
@@ -96,7 +106,7 @@ struct CANNLabQuotaItem: Codable, Identifiable {
     }
 }
 
-struct CANNLabProviderCount: Codable {
+struct CANNLabProviderCount: Codable, Equatable {
     let name: String
     let runningCount: Int
 
@@ -106,7 +116,7 @@ struct CANNLabProviderCount: Codable {
     }
 }
 
-struct CANNLabObservedUsage: Codable {
+struct CANNLabObservedUsage: Codable, Equatable {
     let observedCardHours: Double?
     let observedCoreHours: Double?
 
@@ -116,7 +126,7 @@ struct CANNLabObservedUsage: Codable {
     }
 }
 
-struct CANNLabEnvironment: Codable, Identifiable {
+struct CANNLabEnvironment: Codable, Identifiable, Equatable {
     let id: String
     let name: String
     let username: String
@@ -162,7 +172,7 @@ struct CANNLabEnvironment: Codable, Identifiable {
     }
 }
 
-struct CANNLabTunnel: Codable {
+struct CANNLabTunnel: Codable, Equatable {
     let id: String
     let status: String
     let envId: String
@@ -181,8 +191,8 @@ struct CANNLabTunnel: Codable {
     }
 }
 
-struct CANNLabPollJob: Codable, Identifiable {
-    struct Connection: Codable {
+struct CANNLabPollJob: Codable, Identifiable, Equatable {
+    struct Connection: Codable, Equatable {
         let ok: Bool
     }
 

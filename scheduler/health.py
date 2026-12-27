@@ -409,6 +409,65 @@ def _preflight_matches(rel: str, globs: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(name, g) for g in globs)
 
 
+_PREFLIGHT_CACHE: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+_PREFLIGHT_CACHE_MAX = 512
+_HEX40_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _batch_read_blobs(
+    git: list[str], sha: str, rels: list[str], env: dict[str, str],
+) -> tuple[dict[str, str], list[str]]:
+    """Read multiple committed blobs in a single `git cat-file --batch` call."""
+    if not rels:
+        return {}, []
+    payload = "".join(f"{sha}:{rel}\n" for rel in rels).encode("utf-8")
+    try:
+        proc = subprocess.run(
+            [*git, "cat-file", "--batch"],
+            input=payload, capture_output=True, timeout=15, check=False, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {rel: "" for rel in rels}, list(rels)
+    if proc.returncode != 0:
+        return {rel: "" for rel in rels}, list(rels)
+    buf = proc.stdout
+    pos = 0
+    n = len(buf)
+    contents: dict[str, str] = {}
+    unavailable: list[str] = []
+    for rel in rels:
+        nl = buf.find(b"\n", pos)
+        if nl == -1:
+            contents[rel] = ""
+            unavailable.append(rel)
+            continue
+        header = buf[pos:nl].decode("utf-8", errors="replace")
+        pos = nl + 1
+        if header.endswith(" missing") or header.endswith(" ambiguous"):
+            contents[rel] = ""
+            unavailable.append(rel)
+            continue
+        parts = header.rsplit(" ", 2)
+        if len(parts) != 3:
+            contents[rel] = ""
+            unavailable.append(rel)
+            continue
+        try:
+            size = int(parts[2])
+        except ValueError:
+            contents[rel] = ""
+            unavailable.append(rel)
+            continue
+        if pos + size > n:
+            contents[rel] = ""
+            unavailable.append(rel)
+            pos = n
+            continue
+        contents[rel] = buf[pos:pos + size].decode("utf-8", errors="replace")
+        pos += size + (1 if pos + size < n and buf[pos + size:pos + size + 1] == b"\n" else 0)
+    return contents, unavailable
+
+
 def check_preflight(workspace: Path | str, title: str, sha: str) -> list[dict[str, Any]]:
     """Check the exact committed source tree against built-in and configured rules."""
     from .static_preflight import builtin_checks
@@ -420,6 +479,12 @@ def check_preflight(workspace: Path | str, title: str, sha: str) -> list[dict[st
     repo = _resolve_problem_repo(ws, title)
     if repo is None:
         return []
+    rules_key = json.dumps(rules, sort_keys=True, separators=(",", ":")) if rules else ""
+    raw_sha = sha.strip().lower()
+    if len(raw_sha) == 40 and _HEX40_RE.fullmatch(raw_sha):
+        cached = _PREFLIGHT_CACHE.get((str(repo), raw_sha, rules_key))
+        if cached is not None:
+            return [dict(v) for v in cached]
     git = ["git", "--no-replace-objects", "-C", str(repo)]
     env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
     try:
@@ -429,7 +494,11 @@ def check_preflight(workspace: Path | str, title: str, sha: str) -> list[dict[st
         )
         if commit.returncode:
             return []
-        sha = commit.stdout.strip()
+        sha = commit.stdout.strip().lower()
+        cache_key = (str(repo), sha, rules_key)
+        cached = _PREFLIGHT_CACHE.get(cache_key)
+        if cached is not None:
+            return [dict(v) for v in cached]
         listed = subprocess.run(
             [*git, "ls-tree", "-rz", "--name-only", sha, "--"],
             capture_output=True, text=True, timeout=10, check=False, env=env,
@@ -442,34 +511,9 @@ def check_preflight(workspace: Path | str, title: str, sha: str) -> list[dict[st
     if not all_files:
         return []
 
-    file_cache: dict[str, str] = {}
-    stripped_cache: dict[str, str] = {}
-    unavailable = []
-
-    def _read_committed(rel: str, *, strip_comments: bool) -> str:
-        if rel not in file_cache:
-            try:
-                proc = subprocess.run(
-                    [*git, "cat-file", "blob", f"{sha}:{rel}"],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=10, check=False, env=env,
-                )
-                file_cache[rel] = proc.stdout if proc.returncode == 0 else ""
-                if proc.returncode:
-                    unavailable.append(rel)
-            except (OSError, subprocess.SubprocessError):
-                file_cache[rel] = ""
-                unavailable.append(rel)
-        if not strip_comments:
-            return file_cache[rel]
-        if rel not in stripped_cache:
-            stripped_cache[rel] = _strip_c_comments(file_cache[rel])
-        return stripped_cache[rel]
-
-    violations = builtin_checks({
-        rel: _read_committed(rel, strip_comments=False)
-        for rel in all_files if _preflight_matches(rel, DEFAULT_PREFLIGHT_GLOBS)
-    })
+    default_files = [rel for rel in all_files if _preflight_matches(rel, DEFAULT_PREFLIGHT_GLOBS)]
+    needed_set: set[str] = set(default_files)
+    rule_specs: list[tuple[dict[str, Any], re.Pattern[str], list[str]]] = []
     for rule in rules:
         try:
             flags = re.MULTILINE | (re.IGNORECASE if rule.get("ignore_case") else 0)
@@ -481,6 +525,21 @@ def check_preflight(workspace: Path | str, title: str, sha: str) -> list[dict[st
         matched_paths = [p for p in all_files if _preflight_matches(p, globs)]
         if not matched_paths:
             continue
+        needed_set.update(matched_paths)
+        rule_specs.append((rule, rx, matched_paths))
+
+    file_cache, unavailable = _batch_read_blobs(git, sha, sorted(needed_set), env)
+    stripped_cache: dict[str, str] = {}
+
+    def _read_committed(rel: str, *, strip_comments: bool) -> str:
+        if not strip_comments:
+            return file_cache.get(rel, "")
+        if rel not in stripped_cache:
+            stripped_cache[rel] = _strip_c_comments(file_cache.get(rel, ""))
+        return stripped_cache[rel]
+
+    violations = builtin_checks({rel: file_cache.get(rel, "") for rel in default_files})
+    for rule, rx, matched_paths in rule_specs:
         severity = str(rule.get("severity") or "block").strip().lower()
         if severity not in ("block", "warn", "info"):
             severity = "block"
@@ -523,6 +582,10 @@ def check_preflight(workspace: Path | str, title: str, sha: str) -> list[dict[st
                        "severity": "block", "file": path, "matches": 1, "max_matches": 0,
                        "reason": f"Cannot read committed source {path}",
                        "next_step": "Restore the local Git object and retry preflight."} for path in unavailable)
+    if not unavailable:
+        if len(_PREFLIGHT_CACHE) >= _PREFLIGHT_CACHE_MAX:
+            _PREFLIGHT_CACHE.clear()
+        _PREFLIGHT_CACHE[cache_key] = [dict(v) for v in violations]
     return violations
 
 

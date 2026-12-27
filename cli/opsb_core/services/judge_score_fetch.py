@@ -40,6 +40,7 @@ TERMINAL_JUDGE_STATUSES = {
 }
 
 DEFAULT_RANKING_RETRY_DELAYS: tuple[float, ...] = (2.0, 3.0, 4.0, 5.0)
+DEFAULT_MAX_RANKING_PAGES: int = 200
 
 
 def _parse_iso(ts: str | None) -> datetime.datetime | None:
@@ -333,9 +334,9 @@ def scan_ranking_pages(
     fetch_page: Callable[[int], Any],
     sid: str,
     *,
-    max_pages: int = 7,
+    max_pages: int = DEFAULT_MAX_RANKING_PAGES,
 ) -> dict[str, Any] | None:
-    """Scan ranking pages 1..max_pages strictly matching `sid`."""
+    """Scan ranking pages 1..min(total_pages, max_pages) strictly matching `sid`."""
     for page in range(1, max_pages + 1):
         try:
             payload = fetch_page(page)
@@ -343,14 +344,15 @@ def scan_ranking_pages(
             break
         if not isinstance(payload, dict):
             break
-        matched = match_ranking_row_by_sid(payload.get("rows") or [], sid)
+        rows = payload.get("rows") or []
+        matched = match_ranking_row_by_sid(rows, sid)
         if matched is not None:
             return matched
         try:
             total_pages = int(payload.get("pages") or 1)
         except (TypeError, ValueError):
             total_pages = 1
-        if page >= total_pages:
+        if page >= total_pages or not rows:
             break
     return None
 
@@ -361,7 +363,7 @@ def scan_ranking_for_sid_and_team(
     team_user_ids: set[str],
     team_name: str = "",
     *,
-    max_pages: int = 7,
+    max_pages: int = DEFAULT_MAX_RANKING_PAGES,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Scan ranking pages for both the exact `sid` row AND the team's highest-scoring active row.
 
@@ -395,7 +397,7 @@ def scan_ranking_for_sid_and_team(
             total_pages = int(payload.get("pages") or 1)
         except (TypeError, ValueError):
             total_pages = 1
-        if page >= total_pages:
+        if page >= total_pages or not rows:
             break
     if best_team_row is None:
         best_team_row = sid_row
@@ -412,7 +414,7 @@ def fetch_ranking_row_with_retry(
     *,
     status: str = "Pass",
     retry_delays: tuple[float, ...] = DEFAULT_RANKING_RETRY_DELAYS,
-    max_pages: int = 7,
+    max_pages: int = DEFAULT_MAX_RANKING_PAGES,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any] | None:
     """Strict `sid` ranking scan with short backoff retry on `Pass` async ranking lag."""
@@ -436,7 +438,7 @@ def fetch_ranking_sid_and_team_with_retry(
     *,
     status: str = "Pass",
     retry_delays: tuple[float, ...] = DEFAULT_RANKING_RETRY_DELAYS,
-    max_pages: int = 7,
+    max_pages: int = DEFAULT_MAX_RANKING_PAGES,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Fetch both exact `sid` row and team-best board row with retry on `Pass` async ranking lag."""

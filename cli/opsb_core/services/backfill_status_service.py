@@ -351,6 +351,10 @@ def _write_cache(payload: dict[str, Any]) -> None:
         pass
 
 
+_BACKFILL_FAIL_BACKOFF: dict[str, tuple[str, float]] = {}
+_BACKFILL_FAIL_TTL_SEC = 60.0
+
+
 def probe_backfill_compact(
     workspace: Path | None = None,
     *,
@@ -362,6 +366,8 @@ def probe_backfill_compact(
     Returns ``None`` — never an exception, never a slow call — when the module is missing,
     slower than the budget, exits non-zero, or emits something unparsable.
     """
+    ws_key = str(workspace.expanduser().resolve()) if workspace else ""
+    fp_now = _ledger_fingerprint(None, workspace)
     cached = read_json(CACHE_PATH, None)
     if isinstance(cached, dict) and not force:
         compact = cached.get("compact")
@@ -373,9 +379,15 @@ def probe_backfill_compact(
                 hit["cached"] = True
                 hit["cache_age_sec"] = round(age, 1)
                 return hit
+    if not force:
+        prev_fail = _BACKFILL_FAIL_BACKOFF.get(ws_key)
+        if prev_fail is not None and prev_fail[0] == fp_now and time.monotonic() < prev_fail[1]:
+            return None
     rich, meta = _spawn_status_module(workspace, timeout=budget_sec, offline=True)
     if rich is None:
+        _BACKFILL_FAIL_BACKOFF[ws_key] = (fp_now, time.monotonic() + _BACKFILL_FAIL_TTL_SEC)
         return None
+    _BACKFILL_FAIL_BACKOFF.pop(ws_key, None)
     compact = compact_backfill(rich)
     _write_cache(
         {

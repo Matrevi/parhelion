@@ -181,15 +181,17 @@ actor DaemonClient {
         return .updated(snapshot: snap, etag: respEtag ?? "")
     }
 
-    func invalidate(workspace: String) async {
+    func invalidate(workspace: String, scope: String? = nil) async {
         guard let meta = cachedMeta ?? loadMetadataFromDisk(),
               let url = URL(string: "http://127.0.0.1:\(meta.port)/v1/invalidate") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue(meta.token, forHTTPHeaderField: "X-Opsb-Token")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["workspace": workspace])
-        req.timeoutInterval = 3.0
+        var body: [String: Any] = ["workspace": workspace]
+        if let scope, !scope.isEmpty { body["scope"] = scope }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        req.timeoutInterval = scope == "auth" ? 3.0 : 10.0
         _ = try? await httpSession.data(for: req)
     }
 

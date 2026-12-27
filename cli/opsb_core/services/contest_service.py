@@ -354,6 +354,14 @@ def build_problem_models(
     boards = load_slim_boards(results_dir / "scoring-evidence" / "board-summary.json")
     from .board_refresh_service import current_board
     snapshot, live_boards, scope = current_board(workspace, {p["title"]: p for p in meta["problems"]})
+    estimator = None
+    try:
+        from ..config import ensure_scheduler_path
+        ensure_scheduler_path()
+        from scheduler.estimator import ScoreEstimator
+        estimator = ScoreEstimator(workspace)
+    except Exception:
+        estimator = None
     reconciled = read_json(results_dir/"scoring-evidence/board-reconciled.json",{}).get("board",[])
     judge_counts = {p["title"]:next((a["cases_total"] for a in sorted(p.get("attempts",[]),
                     key=lambda a:str(a.get("judge_at") or ""),reverse=True) if a.get("cases_total")),None)
@@ -416,30 +424,45 @@ def build_problem_models(
                 s7 = h["sha"][:7]
                 runs_by_sha.setdefault(s7, []).append((float(h["score"]), parse_iso(h.get("at")), h["sha"]))
 
-        best_equiv = cur_score
-        best_equiv_sha = active_sha
-        for s7, runs in runs_by_sha.items():
-            full_s = max((r[2] for r in runs), key=len)
-            if active_sha and s7 == active_sha[:7] and cur_score > 0:
-                # Active SHA is already on the live board right now -> contemporary score IS cur_score!
-                cand_equiv = cur_score
-            else:
-                discounted = []
-                for r_sc, r_dt, _ in runs:
-                    if active_dt and r_dt and abs((r_dt - active_dt).total_seconds()) <= 86400:
-                        discounted.append(r_sc * gamma_p)
-                    elif r_dt:
-                        age_d = max(0.0, (now_dt - r_dt).total_seconds() / 86400.0)
-                        discounted.append(r_sc * max(0.82, 1.0 - daily_decay * age_d))
-                    else:
-                        discounted.append(r_sc * gamma_p)
-                cand_equiv = sum(discounted) / len(discounted)
-            if cand_equiv > best_equiv + 1e-6:
-                best_equiv = cand_equiv
-                best_equiv_sha = full_s
+        ledger = None
+        if estimator is not None:
+            try:
+                ledger = estimator.get_problem_ledger(title)
+            except Exception:
+                ledger = None
 
-        best_score = round(best_equiv, 2)
-        hist_best_sha = best_equiv_sha or raw_peak_sha
+        if ledger is not None and (ledger.historical_best_sha is not None or not runs_by_sha):
+            # Single source of truth with scheduler.estimator (cross-era tbest(t) shift + decay anchors)
+            best_score = round(max(cur_score, float(ledger.contemporary_best_score or 0.0)), 2)
+            hist_best_sha = ledger.historical_best_sha or raw_peak_sha
+            gamma_p = float(ledger.decay_factor_gamma)
+            if ledger.active_board_sha and not active_sha:
+                active_sha = ledger.active_board_sha
+        else:
+            best_equiv = cur_score
+            best_equiv_sha = active_sha
+            for s7, runs in runs_by_sha.items():
+                full_s = max((r[2] for r in runs), key=len)
+                if active_sha and s7 == active_sha[:7] and cur_score > 0:
+                    # Active SHA is already on the live board right now -> contemporary score IS cur_score!
+                    cand_equiv = cur_score
+                else:
+                    discounted = []
+                    for r_sc, r_dt, _ in runs:
+                        if active_dt and r_dt and abs((r_dt - active_dt).total_seconds()) <= 86400:
+                            discounted.append(r_sc * gamma_p)
+                        elif r_dt:
+                            age_d = max(0.0, (now_dt - r_dt).total_seconds() / 86400.0)
+                            discounted.append(r_sc * max(0.82, 1.0 - daily_decay * age_d))
+                        else:
+                            discounted.append(r_sc * gamma_p)
+                    cand_equiv = sum(discounted) / len(discounted)
+                if cand_equiv > best_equiv + 1e-6:
+                    best_equiv = cand_equiv
+                    best_equiv_sha = full_s
+
+            best_score = round(best_equiv, 2)
+            hist_best_sha = best_equiv_sha or raw_peak_sha
 
         b_info = boards.get(title, {})
         tcs_raw = b_info.get("testcases") or []

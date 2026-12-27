@@ -2,12 +2,12 @@ import Foundation
 
 struct SupervisorSnapshot: Codable {
     let sampledAt: String
-    let contest: ContestSummary
+    var contest: ContestSummary
     let scheduler: SchedulerState
     let problems: [ProblemItem]
     let submissionQueue: [SubmissionQueueItem]
     var npu: NpuTelemetry
-    let auth: AuthStatus
+    var auth: AuthStatus
     let skills: SkillsStatus
     let workspaces: [String]
     let language: String?
@@ -47,7 +47,7 @@ struct ContestSummary: Codable {
     let modelMaePts: Double?
     /// Contest-wide team ranking from the public board (absent until first fetch).
     let teamRank: Int?
-    let captainAccountId: String?
+    var captainAccountId: String?
     let rankingState: String?
     let totalTeams: Int?
     let teamRankScore: Double?

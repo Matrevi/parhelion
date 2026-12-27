@@ -8,10 +8,11 @@ PROTECTED_FILES: frozenset[str] = frozenset({"main.asc", "judge.asc", "data_util
 
 _MASK = re.compile(r'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''', re.S | re.X)
 _TOKEN = re.compile(r"<<<|>>>|\w+|[^\s]")
-_FUNCTION = re.compile(
-    r"(?P<head>[^;{}]*?\b(?P<name>\w+)\s*\([^;{}]*?\)\s*"
-    r"(?:const\s*)?(?:noexcept(?:\s*\([^;{}]*?\))?\s*)?)\{"
-)
+_BRACE_RE = re.compile(r"[{}]")
+_CALL_ARG_TOKEN_RE = re.compile(r"[(),\[\]{}]")
+_TRAILING_IDENT_RE = re.compile(r"\b(?P<name>\w+)$")
+_TRAILING_NOEXCEPT_RE = re.compile(r"\bnoexcept$")
+_TRAILING_CONST_RE = re.compile(r"\bconst$")
 _STATIC_PTR = re.compile(
     r"\bstatic\s+(?P<ctype>(?:(?:inline|constexpr|const|volatile|__gm__)\s+)*"
     r"(?:[\w:]+\s+)*?[\w:]+)\s*(?P<pointer>\*)?\s*"
@@ -47,19 +48,92 @@ def _static_device_pointers(code):
                 yield match[0].strip()
 
 
+def _match_open_paren(text: str, close_idx: int) -> int:
+    depth = 0
+    for i in range(close_idx, -1, -1):
+        ch = text[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _parse_function_head(segment: str) -> str | None:
+    """Linear-time parser equivalent to `_FUNCTION` on a `;`/`{`/`}`-free header segment."""
+    end = len(segment)
+    while end > 0 and segment[end - 1].isspace():
+        end -= 1
+    if end == 0:
+        return None
+    # Strip optional trailing `noexcept` or `noexcept(...)`
+    if segment[end - 1] == ")":
+        open_idx = _match_open_paren(segment, end - 1)
+        if open_idx > 0:
+            before = open_idx
+            while before > 0 and segment[before - 1].isspace():
+                before -= 1
+            m_noex = _TRAILING_NOEXCEPT_RE.search(segment, 0, before)
+            if m_noex is not None:
+                end = m_noex.start()
+                while end > 0 and segment[end - 1].isspace():
+                    end -= 1
+    else:
+        m_noex = _TRAILING_NOEXCEPT_RE.search(segment, 0, end)
+        if m_noex is not None:
+            end = m_noex.start()
+            while end > 0 and segment[end - 1].isspace():
+                end -= 1
+    # Strip optional trailing `const`
+    m_const = _TRAILING_CONST_RE.search(segment, 0, end)
+    if m_const is not None:
+        end = m_const.start()
+        while end > 0 and segment[end - 1].isspace():
+            end -= 1
+    if end == 0 or segment[end - 1] != ")":
+        return None
+    open_idx = _match_open_paren(segment, end - 1)
+    if open_idx <= 0:
+        return None
+    before = open_idx
+    while before > 0 and segment[before - 1].isspace():
+        before -= 1
+    m_name = _TRAILING_IDENT_RE.search(segment, 0, before)
+    return m_name.group("name") if m_name is not None else None
+
+
 def _functions(text):
     end = 0
-    while match := _FUNCTION.search(text, end):
-        start = match.end()
+    search_from = 0
+    n = len(text)
+    while search_from < n:
+        brace_pos = text.find("{", search_from)
+        if brace_pos == -1:
+            break
+        seg_start = max(
+            end,
+            text.rfind(";", end, brace_pos) + 1,
+            text.rfind("{", end, brace_pos) + 1,
+            text.rfind("}", end, brace_pos) + 1,
+        )
+        head = text[seg_start:brace_pos]
+        name = _parse_function_head(head)
+        if name is None:
+            search_from = brace_pos + 1
+            continue
+        start = brace_pos + 1
         depth = 1
-        end = len(text)
-        for brace in re.finditer(r"[{}]", text[start:]):
+        end = n
+        for brace in _BRACE_RE.finditer(text, start):
             depth += 1 if brace[0] == "{" else -1
             if depth == 0:
-                end = start + brace.start() + 1
+                end = brace.start() + 1
                 break
+        search_from = end
         # Namespaces, extern blocks and classes may enclose functions.
-        yield match["name"], match["head"], text[start:end - 1]
+        yield name, head, text[start:end - 1]
 
 
 def _combine(first, second):
@@ -183,17 +257,17 @@ class _LaunchPaths:
 
 def _call_arguments(text, start):
     depth, args, arg_start = 0, [], start
-    for match in re.finditer(r"[(),\[\]{}]", text[start:]):
+    for match in _CALL_ARG_TOKEN_RE.finditer(text, start):
         token = match[0]
         if token in "([{":
             depth += 1
         elif token in ")]}":
             if depth == 0:
-                return [*args, text[arg_start:start + match.start()]]
+                return [*args, text[arg_start:match.start()]]
             depth -= 1
         elif depth == 0:
-            args.append(text[arg_start:start + match.start()])
-            arg_start = start + match.end()
+            args.append(text[arg_start:match.start()])
+            arg_start = match.end()
     return []
 
 

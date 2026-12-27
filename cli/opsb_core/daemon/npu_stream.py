@@ -11,10 +11,16 @@ from typing import Any, Callable
 
 from ..device_env import device_env_exports
 from ..process_io import close_process_pipes
-from ..services.npu_service import deploy_probe, enrich_npu_payload, read_mac_npu_waiters, sort_npu_payload
+from ..services.npu_service import (
+    deploy_probe,
+    enrich_npu_payload,
+    evict_control_master,
+    read_mac_npu_waiters,
+    sort_npu_payload,
+)
 
-PROBE_VERSION_MARKER = "OPSB_STREAM_PROBE_V7"
-RECONNECT_BACKOFFS = (1.0, 2.0, 5.0)
+PROBE_VERSION_MARKER = "OPSB_STREAM_PROBE_V8"
+RECONNECT_BACKOFFS = (1.0, 2.0, 5.0, 10.0)
 TASK_TRANSITION_GRACE_SEC = 1.8
 
 
@@ -250,16 +256,19 @@ class NpuStreamManager:
 
             remote_cmd = (
                 device_env_exports() +
-                f"if grep -q {PROBE_VERSION_MARKER} ~/.opsb/npu_stream_probe.py 2>/dev/null; then "
+                f"if grep -q {PROBE_VERSION_MARKER} ~/.opsb/npu_stream_probe.py 2>/dev/null "
+                f"&& [ -f ~/.opsb/runtime/arena_cache.py ] && [ -f ~/.opsb/runtime/sitecustomize.py ]; then "
                 f"exec python3 -u ~/.opsb/npu_stream_probe.py --stream --interval {interval:.2f}; "
                 f"else exit 42; fi"
             )
             cmd = [
                 "ssh",
                 "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=5",
-                "-o", "ServerAliveInterval=15",
+                "-o", "ConnectTimeout=8",
+                "-o", "ServerAliveInterval=10",
                 "-o", "ServerAliveCountMax=3",
+                "-o", "TCPKeepAlive=yes",
+                "-o", "ConnectionAttempts=2",
                 host,
                 remote_cmd,
             ]
@@ -378,6 +387,8 @@ class NpuStreamManager:
                     continue
                 err_msg = str(dep.get("error") or "Failed to deploy remote stream probe")
             else:
+                if rc == 255:
+                    evict_control_master(host)
                 err_msg = " | ".join(stderr_lines[-2:]) if stderr_lines else f"SSH stream closed (rc={rc})"
 
             with self._lock:

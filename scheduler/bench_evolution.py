@@ -593,8 +593,15 @@ def compute_loso_cv(
     sha_socs: dict[str, str | None],
     sha_bin_bytes: dict[str, int | None],
     min_tau: dict[str, float],
+    noise_sigma: float | None = None,
 ) -> dict[str, Any]:
-    """Strict Leave-One-SHA-Out cross-validation across same-regime adjacent transitions."""
+    """Strict Leave-One-SHA-Out cross-validation across same-regime adjacent transitions.
+
+    Reliability is scored on *decisive* transitions only: an observed online delta whose
+    magnitude does not clear the measured judge noise (`noise_sigma`, default 1.5 pts) has no
+    reliable direction.  The all-transition numbers are still returned alongside (`all_sample`)
+    so a low-signal history cannot be silently made to look decisive.
+    """
     transitions: list[tuple[str, str, float]] = []
     for idx in range(1, len(sha_order)):
         sa, sb = sha_order[idx - 1], sha_order[idx]
@@ -678,25 +685,50 @@ def compute_loso_cv(
             "thermal_drift_us": round(drift_us, 3),
         })
 
-    errs = [abs(a - p) for a, p in zip(y_acts, y_preds)]
-    mae = sum(errs) / len(errs)
-    rmse = math.sqrt(sum(e * e for e in errs) / len(errs))
-    sp = compute_spearman(y_acts, y_preds)
-    sig = [(a, p) for a, p in zip(y_acts, y_preds) if abs(a) >= 1.5]
-    d_acc = sum(1 for a, p in sig if (a > 0 and p > 0) or (a < 0 and p < 0)) / len(sig) if sig else 0.5
+    def _reliability(acts: list[float], preds: list[float], dir_floor: float) -> dict[str, Any]:
+        if not acts:
+            return {"n_eval": 0, "mae_pts": None, "rmse_pts": None, "spearman": None,
+                    "dir_acc": None, "trust": 0.35}
+        errs = [abs(a - p) for a, p in zip(acts, preds)]
+        mae_l = sum(errs) / len(errs)
+        rmse_l = math.sqrt(sum(e * e for e in errs) / len(errs))
+        sp_l = compute_spearman(acts, preds)
+        sig_l = [(a, p) for a, p in zip(acts, preds) if abs(a) >= dir_floor]
+        d_acc_l = (sum(1 for a, p in sig_l if (a > 0 and p > 0) or (a < 0 and p < 0)) / len(sig_l)) if sig_l else 0.5
+        t_n_l = min(1.0, len(acts) / 7.0)
+        t_sp_l = max(0.0, min(1.0, ((sp_l if sp_l is not None else 0.2) + 0.10) / 0.80))
+        t_mae_l = max(0.0, min(1.0, 1.0 - max(0.0, mae_l - 2.5) / 6.0))
+        trust_l = round(0.15 + 0.85 * t_n_l * (0.55 * t_sp_l + 0.45 * t_mae_l), 3)
+        return {"n_eval": len(acts), "mae_pts": round(mae_l, 2), "rmse_pts": round(rmse_l, 2),
+                "spearman": round(sp_l, 3) if sp_l is not None else None,
+                "dir_acc": round(d_acc_l, 3), "trust": trust_l}
 
-    t_n = min(1.0, len(y_acts) / 7.0)
-    t_sp = max(0.0, min(1.0, ((sp if sp is not None else 0.2) + 0.10) / 0.80))
-    t_mae = max(0.0, min(1.0, 1.0 - max(0.0, mae - 2.5) / 6.0))
-    trust = round(0.15 + 0.85 * t_n * (0.55 * t_sp + 0.45 * t_mae), 3)
+    # Decisive-transition reliability: direction below the measured judge noise is not a signal.
+    decisive_floor = max(1.5, float(noise_sigma)) if noise_sigma and noise_sigma > 0 else 1.5
+    dec_idx = [i for i, a in enumerate(y_acts) if abs(a) >= decisive_floor]
+    all_metrics = _reliability(y_acts, y_preds, 1.5)
+    decisive_metrics = _reliability([y_acts[i] for i in dec_idx], [y_preds[i] for i in dec_idx], decisive_floor)
+    if len(dec_idx) < 2:
+        decisive_metrics = dict(all_metrics)
+    for row, y_act in zip(cv_rows, y_acts):
+        row["decisive"] = abs(y_act) >= decisive_floor
 
     return {
-        "loocv_mae_pts": round(mae, 2),
-        "loocv_rmse_pts": round(rmse, 2),
-        "loocv_spearman": round(sp, 3) if sp is not None else None,
-        "loocv_dir_acc": round(d_acc, 3),
-        "calibration_trust": trust,
-        "n_eval": len(y_acts),
+        "loocv_mae_pts": decisive_metrics["mae_pts"],
+        "loocv_rmse_pts": decisive_metrics["rmse_pts"],
+        "loocv_spearman": decisive_metrics["spearman"],
+        "loocv_dir_acc": decisive_metrics["dir_acc"],
+        "calibration_trust": decisive_metrics["trust"],
+        "n_eval": decisive_metrics["n_eval"],
+        "n_transitions": len(y_acts),
+        "decisive_threshold_us": round(decisive_floor, 3),
+        "decisive_metrics": decisive_metrics,
+        "all_sample_metrics": all_metrics,
+        "loocv_mae_pts_all_sample": all_metrics["mae_pts"],
+        "loocv_rmse_pts_all_sample": all_metrics["rmse_pts"],
+        "loocv_spearman_all_sample": all_metrics["spearman"],
+        "loocv_dir_acc_all_sample": all_metrics["dir_acc"],
+        "calibration_trust_all_sample": all_metrics["trust"],
         "cv_transitions": cv_rows,
     }
 

@@ -281,6 +281,7 @@ class SchedulerEngine:
         self.held_items: dict[str, dict[str, Any]] = dict(self._raw_state.get("held_items", {}))
         self.verified_escapes: dict[str, dict[str, Any]] = dict(self._raw_state.get("verified_escapes", {}))
         self.refresh_models()
+        self._models_fresh: bool = True
 
     def refresh_models(self) -> None:
         # Capture before loading the model so a concurrent receipt or board update invalidates the next view.
@@ -454,14 +455,21 @@ class SchedulerEngine:
             if item.get("queue_state") in ("PENDING", "HELD") and item.get("stages"):
                 offered.append({"sha": item.get("sha"), "stages": item["stages"], "title": item.get("title"),
                                 "estimate": {"estimated_score": item.get("estimated_score")}})
+        catalog_keys: dict[str, Any] = {}
         for verdict in offered:
             try:
-                candidate_archive.offer(self.workspace, str(verdict.get("title") or ""), verdict)
+                title = str(verdict.get("title") or "")
+                if title and title not in catalog_keys:
+                    catalog_keys[title] = case_map.local_catalog(self.workspace, title)[0]
+                candidate_archive.offer(
+                    self.workspace, title, verdict,
+                    catalog_key=catalog_keys.get(title),
+                )
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         return candidate_archive.summary(self.workspace, sorted(self.estimator.problems_meta))
 
-    def _discover_unsubmitted_candidates(self) -> list[dict[str, Any]]:
+    def _discover_unsubmitted_candidates(self, *, quota: QuotaStatus | None = None) -> list[dict[str, Any]]:
         """Find newest validated green SHA per problem not yet submitted, and gate-evaluate it."""
         tried: set[tuple[str, str]] = set()
         tried_short: set[tuple[str, str]] = set()
@@ -482,13 +490,32 @@ class SchedulerEngine:
                 csha = r.get("canonical_sha") or resolve_sha(self.workspace, t_name, r.get("sha"))
                 _mark_tried(t_name, r.get("sha"))
                 _mark_tried(t_name, csha)
-        for rec_f in (self.workspace / "results").glob("*/*/submission-receipt.json"):
+        results_root = self.workspace / "results"
+        if results_root.is_dir():
             try:
-                vc = json.loads(rec_f.read_text()).get("validated_commit")
-                if vc:
-                    _mark_tried(rec_f.parents[1].name, vc)
-            except Exception:
-                continue
+                with os.scandir(results_root) as prob_entries:
+                    for prob_ent in prob_entries:
+                        if not prob_ent.is_dir():
+                            continue
+                        try:
+                            with os.scandir(prob_ent.path) as sha_entries:
+                                for sha_ent in sha_entries:
+                                    if not sha_ent.is_dir():
+                                        continue
+                                    rec_p = os.path.join(sha_ent.path, "submission-receipt.json")
+                                    if not os.path.isfile(rec_p):
+                                        continue
+                                    try:
+                                        with open(rec_p, "r", encoding="utf-8") as rf:
+                                            vc = json.load(rf).get("validated_commit")
+                                        if vc:
+                                            _mark_tried(prob_ent.name, vc)
+                                    except Exception:
+                                        continue
+                        except OSError:
+                            continue
+            except OSError:
+                pass
         for ov_key, ov in self.overrides.items():
             if isinstance(ov, dict) and ov.get("action") == "skip" and ":" in ov_key:
                 t_name, o_sha = ov_key.split(":", 1)
@@ -505,6 +532,7 @@ class SchedulerEngine:
                     sha=ledger.historical_best_sha,
                     note="auto-detected CRITICAL_RESTORE for confirmed zero board score",
                     force=True,
+                    quota=quota,
                 )
                 candidates.append(verdict.to_dict())
                 continue
@@ -513,21 +541,44 @@ class SchedulerEngine:
             res_dir = self.workspace / "results" / title
             if not res_dir.is_dir():
                 continue
-            runs: list[tuple[str, str]] = []
-            for rj in res_dir.glob("*/result.json"):
-                try:
-                    d = json.loads(rj.read_text())
-                    if d.get("sha") and (d.get("exit_code") == 0 or self.gate.probe_allowance(title, d["sha"])["allowed"]):
-                        runs.append((str(d.get("finished_at", "")), str(d["sha"]).lower()))
-                except Exception:
-                    continue
-            runs.sort(reverse=True)
-            if not runs:
+            raw_runs: list[tuple[str, str, Any]] = []
+            try:
+                with os.scandir(res_dir) as entries:
+                    for ent in entries:
+                        if not ent.is_dir():
+                            continue
+                        rj_p = os.path.join(ent.path, "result.json")
+                        if not os.path.isfile(rj_p):
+                            continue
+                        try:
+                            with open(rj_p, "r", encoding="utf-8") as rf:
+                                d = json.load(rf)
+                            if d.get("sha"):
+                                raw_runs.append((str(d.get("finished_at", "")), str(d["sha"]).lower(), d.get("exit_code")))
+                        except Exception:
+                            continue
+            except OSError:
                 continue
-            _, newest_sha = runs[0]
+            raw_runs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            newest_sha: str | None = None
+            probe_exhausted = False
+            for _, cand_sha, exit_code in raw_runs:
+                if exit_code == 0:
+                    newest_sha = cand_sha
+                    break
+                if probe_exhausted:
+                    continue
+                probe_info = self.gate.probe_allowance(title, cand_sha)
+                if probe_info["allowed"]:
+                    newest_sha = cand_sha
+                    break
+                if not probe_info.get("bootstrap_stage"):
+                    probe_exhausted = True
+            if not newest_sha:
+                continue
             if (title, newest_sha) in tried or (len(newest_sha) >= 7 and (title, newest_sha[:7]) in tried_short):
                 continue
-            verdict = self.gate.evaluate(title=title, sha=newest_sha, note="unsubmitted latest validation")
+            verdict = self.gate.evaluate(title=title, sha=newest_sha, note="unsubmitted latest validation", quota=quota)
             candidates.append(verdict.to_dict())
 
         candidates.sort(
@@ -587,8 +638,12 @@ class SchedulerEngine:
             )
 
         @cache
+        def gate_quota_cached() -> QuotaStatus:
+            return quota if quota is not None else self.gate.get_quota_status()
+
+        @cache
         def gate_evidence() -> tuple[tuple[Any, ...], dict[str, list[int]]]:
-            gate_quota = quota if quota is not None else self.gate.get_quota_status()
+            gate_quota = gate_quota_cached()
             try:
                 closing = close_sweep.window_state(close_sweep.closing_config(self.workspace))
             except (OSError, ValueError, TypeError, OverflowError):
@@ -680,6 +735,7 @@ class SchedulerEngine:
                 speedup=rec.get("speedup"),
                 note=rec.get("note", ""),
                 force=bool(rec.get("force", False)),
+                quota=gate_quota_cached(),
             )
             est = verdict.estimate
             item = {
@@ -746,6 +802,7 @@ class SchedulerEngine:
                 sha=csha,
                 speedup=h_rec.get("speedup"),
                 note=h_rec.get("note", ""),
+                quota=gate_quota_cached(),
             )
             est = verdict.estimate
             item = {
@@ -874,7 +931,9 @@ class SchedulerEngine:
 
     def status(self, offline: bool = False, limit_history: int = 25) -> dict[str, Any]:
         """Full unified JSON state for `OpsSupervisor.app` and `opsb status`."""
-        self.refresh_models()
+        if not getattr(self, "_models_fresh", False) or _queue_model_evidence(self.workspace / "results") != getattr(self, "_queue_model_sig", None):
+            self.refresh_models()
+        self._models_fresh = False
         npu_live = self.npu_scheduler.inspect_live_queue(offline=offline)
         priorities = self.npu_scheduler.rank_problem_priorities(live_tasks=npu_live.get("tasks", []))
         quota = self.gate.get_quota_status()
@@ -957,7 +1016,7 @@ class SchedulerEngine:
             },
             "npu_queue": npu_live.get("tasks", []),
             "submit_queue": (submit_queue := self.build_submit_queue_view(limit_history=limit_history, quota=quota)),
-            "unsubmitted_candidates": (unsubmitted := self._visible_unsubmitted(submit_queue)),
+            "unsubmitted_candidates": (unsubmitted := self._visible_unsubmitted(submit_queue, quota=quota)),
             "candidate_archive": self._candidate_archive(unsubmitted, submit_queue),
             "quota": {
                 **quota.to_dict(),
@@ -973,9 +1032,9 @@ class SchedulerEngine:
             "config": self.config.to_dict(),
         })
 
-    def _visible_unsubmitted(self, queue):
+    def _visible_unsubmitted(self, queue, *, quota: QuotaStatus | None = None):
         from .parhelion_paths import is_minimal_problem
-        candidates = self._discover_unsubmitted_candidates()
+        candidates = self._discover_unsubmitted_candidates(quota=quota)
         if self.config.submit_mode == "reviewer_gate":
             candidates = [row for row in candidates if row.get("is_critical_restore")
                           or is_minimal_problem(row.get("title"))

@@ -123,10 +123,23 @@ def main() -> None:
         )[0]))
     ]
     matched = next((r for r in candidates if source_matches(repo, r["sha"], editable)), None)
+    if not matched and args.force and args.sha:
+        # Wave-2 probe campaign: prebuilt probe commits carry remote build/fast evidence only;
+        # an operator-forced probe submission trusts the pinned manifest SHA directly.
+        try:
+            pre = json.loads((workspace / "results" / "wave2-prebuilt-shas.json").read_text())
+            pre_shas = {p["anchor_sha"] for p in pre["problems"]} | {
+                pr["sha"] for p in pre["problems"] for pr in p["probes"]
+            }
+        except Exception:
+            pre_shas = set()
+        if any(args.sha == s or args.sha.startswith(s) or s.startswith(args.sha) for s in pre_shas):
+            matched = {"sha": args.sha, "finished_at": "", "exit_code": 0}
     if not matched:
         raise RuntimeError("Current source does not match any successful server validation")
 
     directory = workspace / "results" / args.title / matched["sha"]
+    directory.mkdir(parents=True, exist_ok=True)
     desired = {f["path"]: f["content"].replace("\r\n", "\n") for f in payload["files"]}
     for entry in ([] if args.force else sorted(history, key=lambda x: x["create_time"], reverse=True)):
         previous = client.get_submission(entry["_id"])

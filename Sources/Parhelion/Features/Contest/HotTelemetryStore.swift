@@ -78,7 +78,9 @@ final class HotTelemetryStore: ObservableObject {
         npu = frame.npu
         mergeTelemetryHistory(from: frame.npu)
         pipeline = frame.pipeline
-        schedulerHot = frame.schedulerHot
+        if schedulerHot != frame.schedulerHot {
+            schedulerHot = frame.schedulerHot
+        }
         if let mesh = frame.agentMesh {
             agentMesh = mesh
         }
@@ -86,11 +88,20 @@ final class HotTelemetryStore: ObservableObject {
             testRuns = runs
         }
         applyDeviceHosts(frame.npuHosts)
-        daemonOnline = true
-        streamConnected = frame.daemonStats.streamConnected
-        probeBackend = frame.daemonStats.probeBackend
-        dcmiSampleMs = frame.daemonStats.dcmiSampleMs
-        streamLatencyMs = max(frame.daemonStats.dcmiSampleMs, frame.daemonStats.hotBuildMs + decodeMs)
+        if !daemonOnline { daemonOnline = true }
+        if streamConnected != frame.daemonStats.streamConnected {
+            streamConnected = frame.daemonStats.streamConnected
+        }
+        if probeBackend != frame.daemonStats.probeBackend {
+            probeBackend = frame.daemonStats.probeBackend
+        }
+        if dcmiSampleMs != frame.daemonStats.dcmiSampleMs {
+            dcmiSampleMs = frame.daemonStats.dcmiSampleMs
+        }
+        let nextLatency = max(frame.daemonStats.dcmiSampleMs, frame.daemonStats.hotBuildMs + decodeMs)
+        if streamLatencyMs != nextLatency {
+            streamLatencyMs = nextLatency
+        }
     }
 
     func applyFallbackNpu(_ newNpu: NpuTelemetry) {

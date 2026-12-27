@@ -360,6 +360,29 @@ class BenchmarkCalibrator:
             return "fast_single_session_l0"
         return "legacy_multiproc_pmu"
 
+    def _strict_perf_ids(self, title: str) -> set[str] | None:
+        spec = self.load_perf_spec(title)
+        if spec.get("strict_perf_ids") is not True:
+            return None
+        return {b["id"] for b in spec.get("hidden_buckets", []) if isinstance(b, dict) and b.get("id")}
+
+    @staticmethod
+    def _scope_perf(data: dict[str, Any] | None, ids: set[str] | None) -> dict[str, Any] | None:
+        """Apply an opt-in hidden ID allowlist before ranking logs or merging backfill.
+
+        Preserve the original hardware evidence and source, even when all profiler
+        IDs were retired, so an empty match cannot fall back to host timings.
+        """
+        if ids is None or not data:
+            return data
+        scoped = data.copy()
+        for key in ("cases", "profiler_cases", "profiler_min_cases", "profiler_max_cases",
+                    "profiler_first_iter_cases", "profiler_block_dims", "same_soc_exec_cases",
+                    "dev_event_cases", "torch_cases"):
+            if data.get(key):
+                scoped[key] = {k: v for k, v in data[key].items() if k in ids}
+        return scoped
+
     def _extract_bucket_timings(
         self,
         title: str,
@@ -376,10 +399,11 @@ class BenchmarkCalibrator:
         res_dir = self.workspace / "results" / title
         vlog = res_dir / sha / "validation.log"
         rj_path = res_dir / sha / "result.json"
-        backfill = self._backfill_pairings(title, sha)
+        ids = self._strict_perf_ids(title)
+        backfill = self._scope_perf(self._backfill_pairings(title, sha), ids)
 
         vlog_text = vlog.read_text(errors="replace") if vlog.is_file() else ""
-        best_perf = parse_validation_perf(vlog_text) if vlog_text else None
+        best_perf = self._scope_perf(parse_validation_perf(vlog_text), ids) if vlog_text else None
         best_regime = self._detect_profiler_regime(rj_path, vlog_text) if best_perf is not None else "none"
         # Scan C++-identical sibling commits in live mode whenever the direct log is missing,
         # incomplete, on a different SoC, OR measured under the legacy multi-proc PMU regime!
@@ -387,7 +411,8 @@ class BenchmarkCalibrator:
             best_perf is None
             or best_regime != "fast_single_session_l0"
             or (best_perf.get("runtime_soc") != target_soc and not best_perf["profiler_cases"])
-            or (title == "ConcatD" and len(best_perf["profiler_cases"]) < 12)
+            or (ids is not None and len(best_perf["profiler_cases"]) < len(ids))
+            or (ids is None and title == "ConcatD" and len(best_perf["profiler_cases"]) < 12)
         )
         if needs_sibling_search and res_dir.is_dir():
             fp = _code_fingerprint(repo, sha)
@@ -414,7 +439,7 @@ class BenchmarkCalibrator:
                     ctxt = cvlog.read_text(errors="replace")
                     if target_soc and f"RUNTIME_SOC={target_soc}" not in ctxt:
                         continue
-                    cp = parse_validation_perf(ctxt)
+                    cp = self._scope_perf(parse_validation_perf(ctxt), ids)
                     c_reg = self._detect_profiler_regime(cand_rj, ctxt)
                     cand_key = (
                         1 if (cp["profiler_cases"] and c_reg == "fast_single_session_l0") else 0,
@@ -542,7 +567,8 @@ class BenchmarkCalibrator:
         res_dir = self.workspace / "results" / title
         vlog = res_dir / sha / "validation.log"
         rj_path = res_dir / sha / "result.json"
-        backfill = self._backfill_pairings(title, sha)
+        ids = self._strict_perf_ids(title)
+        backfill = self._scope_perf(self._backfill_pairings(title, sha), ids)
 
         rj_data: dict[str, Any] = {}
         if rj_path.is_file():
@@ -552,7 +578,7 @@ class BenchmarkCalibrator:
                 rj_data = {}
 
         vlog_text = vlog.read_text(errors="replace") if vlog.is_file() else ""
-        best_perf = parse_validation_perf(vlog_text) if vlog_text else None
+        best_perf = self._scope_perf(parse_validation_perf(vlog_text), ids) if vlog_text else None
         best_regime = self._detect_profiler_regime(rj_path, vlog_text) if best_perf is not None else "none"
         best_rj = rj_data
 
@@ -560,7 +586,8 @@ class BenchmarkCalibrator:
             best_perf is None
             or best_regime != "fast_single_session_l0"
             or (best_perf.get("runtime_soc") != target_soc and not best_perf["profiler_cases"])
-            or (title == "ConcatD" and len(best_perf["profiler_cases"]) < 12)
+            or (ids is not None and len(best_perf["profiler_cases"]) < len(ids))
+            or (ids is None and title == "ConcatD" and len(best_perf["profiler_cases"]) < 12)
         )
         if needs_sibling and res_dir.is_dir():
             fp = _code_fingerprint(repo, sha)
@@ -587,7 +614,7 @@ class BenchmarkCalibrator:
                     ctxt = cvlog.read_text(errors="replace")
                     if target_soc and f"RUNTIME_SOC={target_soc}" not in ctxt:
                         continue
-                    cp = parse_validation_perf(ctxt)
+                    cp = self._scope_perf(parse_validation_perf(ctxt), ids)
                     c_reg = self._detect_profiler_regime(cand_rj, ctxt)
                     cand_key = (
                         1 if (cp["profiler_cases"] and c_reg == "fast_single_session_l0") else 0,
@@ -983,6 +1010,33 @@ class BenchmarkCalibrator:
             anchor_ts = ref_now
 
         rows = self.estimator._filtered_outcomes(title, as_of=as_of)
+        # --- Calibration sample hygiene (R5 §7 / tomography workstream) -----------------
+        # `[CAL-*]` controlled-throttle shots and `intent=probe` speculative shots are not
+        # optimization candidates: their online scores were deliberately degraded by probe
+        # instrumentation or taken as speculative undo-able probes.  Keeping them in the
+        # convergence sample corrupts every historical direction label, so drop them from the
+        # *calibration* rows while recording each exclusion for traceability (the receipts,
+        # queue rows and results/ stay untouched).
+        excluded_cal_samples: list[dict[str, Any]] = []
+        kept_rows: list[dict[str, Any]] = []
+        for _r in rows:
+            _note = str(_r.get("note") or "")
+            _intent = str(_r.get("intent") or "").strip().lower()
+            _reason = ""
+            if _note.lstrip().upper().startswith("[CAL-"):
+                _reason = "cal_harness_probe"
+            elif _intent == "probe":
+                _reason = "probe_intent"
+            if _reason:
+                excluded_cal_samples.append({
+                    "sha": str(_r.get("canonical_sha") or _r.get("sha") or "")[:7],
+                    "score": _r.get("score"),
+                    "reason": _reason,
+                    "note": _note[:120],
+                })
+                continue
+            kept_rows.append(_r)
+        rows = kept_rows
         sha_draws: dict[str, list[float]] = {}
         sha_raw: dict[str, list[float]] = {}
         sha_order: list[str] = []
@@ -1129,7 +1183,17 @@ class BenchmarkCalibrator:
         b_corr = fit["bucket_correlations"]
         b_npairs = fit["bucket_pair_counts"]
 
-        # True Leave-One-SHA-Out Cross-Validation for honest out-of-sample reliability
+        # True Leave-One-SHA-Out Cross-Validation for honest out-of-sample reliability.
+        # Reliability is scored on decisive transitions (|Δ| >= measured judge noise); the
+        # all-transition numbers are carried alongside for an unvarnished comparison.
+        _noise_sigma: float | None = None
+        try:
+            from . import judge_noise as _judge_noise
+            _noise_rec = _judge_noise.sigma_for(self.workspace, title)
+            if _noise_rec and _noise_rec.get("sigma"):
+                _noise_sigma = float(_noise_rec["sigma"])
+        except Exception:
+            _noise_sigma = None
         cv = compute_loso_cv(
             bucket_ids=bucket_ids,
             strata=strata_map,
@@ -1141,6 +1205,7 @@ class BenchmarkCalibrator:
             sha_socs=soc_by_sha,
             sha_bin_bytes=bin_bytes_by_sha,
             min_tau=observed_min_tau,
+            noise_sigma=_noise_sigma,
         )
 
         # Anchor-calibrated `theta0` & sane bounded `beta_p` (for display & backward compatibility)
@@ -1446,6 +1511,17 @@ class BenchmarkCalibrator:
             "loocv_spearman": cv["loocv_spearman"],
             "loocv_dir_acc": cv["loocv_dir_acc"],
             "calibration_trust": cv["calibration_trust"],
+            "decisive_threshold_us": cv.get("decisive_threshold_us"),
+            "n_decisive_transitions": cv.get("n_eval"),
+            "n_transitions": cv.get("n_transitions"),
+            "decisive_metrics": cv.get("decisive_metrics"),
+            "all_sample_metrics": cv.get("all_sample_metrics"),
+            "loocv_dir_acc_all_sample": cv.get("loocv_dir_acc_all_sample"),
+            "calibration_trust_all_sample": cv.get("calibration_trust_all_sample"),
+            "loocv_mae_pts_all_sample": cv.get("loocv_mae_pts_all_sample"),
+            "loocv_spearman_all_sample": cv.get("loocv_spearman_all_sample"),
+            "calibration_sample_excluded": excluded_cal_samples,
+            "calibration_sample_excluded_count": len(excluded_cal_samples),
             "last_predicted_score": last_pred,
             "last_actual_score": last_actual,
             "last_residual_pts": last_res,
@@ -1509,7 +1585,9 @@ class BenchmarkCalibrator:
         cal_file = self.workspace / "results" / title / "calibration.json"
         if cal_file.is_file():
             doc, ok = read_json_safe(cal_file)
-            if ok and isinstance(doc, dict) and doc.get("model_version") == MODEL_VERSION:
+            ids = self._strict_perf_ids(title)
+            if (ok and isinstance(doc, dict) and doc.get("model_version") == MODEL_VERSION
+                    and (ids is None or set(doc.get("bucket_order") or []) == ids)):
                 esc = self.inspect_escape_state(title)
                 doc["escape_lock"] = esc["escape_lock"]
                 doc["escape_sha"] = esc["escape_short_sha"]
@@ -1723,6 +1801,14 @@ class BenchmarkCalibrator:
                 "loocv_spearman": cal.get("loocv_spearman"),
                 "loocv_dir_acc": cal.get("loocv_dir_acc"),
                 "calibration_trust": cal.get("calibration_trust"),
+                "decisive_threshold_us": cal.get("decisive_threshold_us"),
+                "n_decisive_transitions": cal.get("n_decisive_transitions"),
+                "n_transitions": cal.get("n_transitions"),
+                "loocv_dir_acc_all_sample": cal.get("loocv_dir_acc_all_sample"),
+                "calibration_trust_all_sample": cal.get("calibration_trust_all_sample"),
+                "loocv_mae_pts_all_sample": cal.get("loocv_mae_pts_all_sample"),
+                "loocv_spearman_all_sample": cal.get("loocv_spearman_all_sample"),
+                "calibration_sample_excluded_count": cal.get("calibration_sample_excluded_count"),
                 "transfer_gamma": cal.get("transfer_gamma"),
                 "alpha_cold": cal.get("alpha_cold"),
                 "spec_buckets": cal.get("spec_bucket_count"),

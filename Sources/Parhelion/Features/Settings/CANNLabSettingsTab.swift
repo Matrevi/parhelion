@@ -31,7 +31,14 @@ struct CANNLabSettingsTab: View {
                 .frame(minWidth: 560)
                 .padding(.leading, 12)
         }
+        .onAppear {
+            store.setCANNLabSettingsVisible(true)
+        }
+        .onDisappear {
+            store.setCANNLabSettingsVisible(false)
+        }
         .task {
+            store.setCANNLabSettingsVisible(true)
             await store.reloadCANNLabStatus()
             if selectedAccountId.isEmpty {
                 let externals = store.cannlabStatus?.externalSshHosts ?? []

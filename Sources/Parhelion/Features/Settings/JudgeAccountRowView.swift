@@ -5,6 +5,7 @@ struct JudgeAccountRowView: View {
     let lang: AppLanguage
     let captainSelected: Bool?
     let actionsBusy: Bool
+    var toggleBusy: Bool = false
     let onQuickRefresh: (JudgeAccountSlot) -> Void
     let onSelectForRelogin: (JudgeAccountSlot) -> Void
     let onForgetPassword: (JudgeAccountSlot) -> Void
@@ -86,6 +87,7 @@ struct JudgeAccountRowView: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.mini)
+                .disabled(toggleBusy)
             if !slot.isPrimary {
                 iconButton("trash", title: lang.tr("移除该队员会话", "Remove teammate session"), action: onRemove)
             }

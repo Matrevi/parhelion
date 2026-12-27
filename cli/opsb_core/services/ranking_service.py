@@ -4,7 +4,7 @@ The public ranking page is an SPA; its data comes from
 ``GET /api/submissions/contest/<contest_id>/stats`` which returns one row per
 team: ``{team: {team_name, ...}, score, passCount, submissionCount}``.
 Ranking mode for this contest is ``score`` (descending), with pass count and
-submission count as stable tie-breakers.
+fewer submissions as tie-breakers. Exact ties retain the source order.
 
 The board is cached on disk so `opsb status` never blocks on the network:
 a stale cache is served immediately, and a refresh happens at most once per
@@ -15,18 +15,22 @@ refresh in a background thread so the app's card follows every new result.
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 from urllib.parse import quote, unquote, urlsplit
 
 from ..device_env import device_text
+from ..config import parse_iso, read_json, workspace_state_dir
+from . import leaderboard_daily
 from .auth_service import list_judge_accounts
+from .judge_quota import beijing_date
 from .judge_score_fetch import atomic_write_json, fetch_json_with_cookie
 
 CACHE_TTL_SEC = 30.0           # serve-fresh window for status reads (30s)
@@ -185,14 +189,8 @@ def _get_json(path: str) -> Any:
         return _json.loads(resp.read().decode("utf-8"))
 
 
-def fetch_team_ranking(target: tuple[str, ...]) -> dict[str, Any]:
-    """Fetch the whole contest board and locate our team by name. Blocking."""
+def _contest(target: tuple[str, ...], get: Callable[[str], Any]) -> tuple[str, str | None]:
     group, ref, team_name = target[:3]
-    anchored = len(target) > 3
-    get = _get_json
-    if anchored:
-        from functools import partial
-        get = partial(fetch_json_with_cookie, *captain_session(target))
     contest_id = ref
     if not re.fullmatch(r"[0-9a-fA-F]{24}", ref):
         group_path = "/api/groups/public" if group == "public" else "/api/groups/name/" + quote(group, safe="")
@@ -203,6 +201,100 @@ def fetch_team_ranking(target: tuple[str, ...]) -> dict[str, Any]:
             raise ValueError(f"Cannot resolve contest {group}/{ref}")
         contest_id = matches[0]["_id"]
         team_name = team_name or (matches[0].get("signup_status") or {}).get("team_name")
+    return contest_id, team_name
+
+
+def _standings(contest_id: str, get: Callable[[str], Any]) -> list[tuple[float, int, int, dict]]:
+    """Share the same full-precision ordering with the dashboard's team card."""
+    rows = get("/api/submissions/contest/" + quote(contest_id, safe="") + "/stats")
+    if not isinstance(rows, list):
+        raise RuntimeError("ranking payload is not a list")
+    scored = []
+    for row in rows:
+        try:
+            score = float(row.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        if not math.isfinite(score):
+            raise ValueError("Invalid ranking score")
+        scored.append((score, int(row.get("passCount") or 0), int(row.get("submissionCount") or 0), row))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return scored
+
+
+def _board_scope(target: tuple[str, ...]) -> list[str]:
+    return [device_text("judge_base"), *(target[:2] if target[0] == "public" else target)]
+
+
+def _team_name(row: dict) -> str:
+    return str((row.get("team") or {}).get("team_name") or row.get("team_name") or "").strip()
+
+
+def contest_leaderboard(workspace: Path, *, force: bool = False) -> dict:
+    """Read the standings without requiring team registration or touching the submission gates."""
+    from functools import partial
+
+    target = _target(workspace)
+    if not target:
+        raise ValueError("No contest configured")
+    public = target[0] == "public"
+    scope = _board_scope(target)
+    path = workspace_state_dir(workspace) / "leaderboard.json"
+    cached = read_json(path)
+    if not isinstance(cached, dict) or cached.get("scope") != scope or not isinstance(cached.get("rows"), list):
+        cached = None
+    if cached:
+        since = parse_iso(cached.get("today_since") or cached.get("fetched_at"))
+        if not since or not since.tzinfo or beijing_date(since) != beijing_date():
+            cached.pop("today_since", None)
+            for row in cached["rows"]:
+                row.pop("today", None)
+                row.pop("today_kind", None)
+        elif not force and _age_sec(cached) <= CACHE_TTL_SEC:
+            return cached
+    try:
+        get = _get_json
+        if public:
+            # A public scoreboard does not need a captain's session.
+            get = partial(fetch_json_with_cookie, device_text("judge_base"), "")
+        elif len(target) > 3:
+            get = partial(fetch_json_with_cookie, *captain_session(target))
+        contest_id, _ = _contest(target, get)
+        rows = []
+        measured = []
+        for rank, (score, passed, submissions, row) in enumerate(_standings(contest_id, get), 1):
+            entry = {"rank": rank, "team": _team_name(row), "score": round(score, 2), "passed": passed,
+                     "attempts": int(row["attemptCount"]) if row.get("attemptCount") is not None else None,
+                     "submissions": submissions}
+            rows.append(entry)
+            if row.get("submissionCount") is not None:
+                measured.append(entry)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+        if cached and _target(workspace) == target:
+            return {**cached, "stale": True}
+        raise
+    if _target(workspace) != target:
+        raise ValueError("Contest changed while loading")
+    now = datetime.now(timezone.utc)
+    data = {"scope": scope, "contest_id": contest_id, "rows": rows,
+            "fetched_at": now.isoformat(), "stale": False}
+    team = _read_cache(_cache_path(workspace), target) or {}
+    mine = team.get("team_name") if team.get("contest_id") == contest_id else target[2]
+    since = leaderboard_daily.annotate(workspace, [*scope, contest_id], measured, mine or "", now)
+    if since:
+        data["today_since"] = since
+    _write_cache(path, data)
+    return data
+
+
+def fetch_team_ranking(target: tuple[str, ...], *, workspace: Path | None = None) -> dict[str, Any]:
+    """Fetch the whole contest board and locate our team by name. Blocking."""
+    anchored = len(target) > 3
+    get = _get_json
+    if anchored:
+        from functools import partial
+        get = partial(fetch_json_with_cookie, *captain_session(target))
+    contest_id, team_name = _contest(target, get)
     team_id = ""
     base_path = "/api/contests/" + quote(contest_id, safe="")
     if anchored or not team_name:
@@ -228,18 +320,12 @@ def fetch_team_ranking(target: tuple[str, ...]) -> dict[str, Any]:
                 "team_id": team_id, "rank": None, "fetched_at": datetime.now(timezone.utc).isoformat()}
     if not wanted:
         return {**identity, "ranking_state": "no_team"}
-    rows = get("/api/submissions/contest/" + quote(contest_id, safe="") + "/stats")
-    if not isinstance(rows, list):
-        raise RuntimeError("ranking payload is not a list")
-
-    scored = []
-    for row in rows:
-        try:
-            score = float(row.get("score") or 0.0)
-        except Exception:
-            score = 0.0
-        scored.append((score, int(row.get("passCount") or 0), int(row.get("submissionCount") or 0), row))
-    scored.sort(key=lambda item: (-item[0], -item[1], -item[2]))
+    scored = _standings(contest_id, get)
+    if workspace and _target(workspace) == target:
+        # Reuse the dashboard's existing fetch even when the leaderboard is closed.
+        counters = [{"team": _team_name(row), "submissions": count}
+                    for _, _, count, row in scored if row.get("submissionCount") is not None]
+        leaderboard_daily.observe(workspace, [*_board_scope(target), contest_id], counters, datetime.now(timezone.utc))
 
     for idx, (score, pass_count, sub_count, row) in enumerate(scored, start=1):
         name = str((row.get("team") or {}).get("team_name") or "").strip()
@@ -290,7 +376,7 @@ def team_ranking(
     if not _refresh_lock.acquire(blocking=False):
         return cached
     try:
-        payload = fetch_team_ranking(target)
+        payload = fetch_team_ranking(target, workspace=workspace)
         if _target(workspace) != target:
             return None
         _write_cache(path, payload)

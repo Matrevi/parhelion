@@ -26,14 +26,14 @@ struct UIState<Value>: DynamicProperty {
     }
 }
 
-/// Epoch-anchored 0.5s wall-clock ticker ensuring zero drift between server timestamps and UI timers.
+/// Epoch-anchored 1s wall-clock ticker ensuring zero drift between server timestamps and UI timers.
 @MainActor
 final class WallClockTicker: ObservableObject {
     @Published var nowEpoch: Double = Date().timeIntervalSince1970
     private var timer: Timer?
 
     init() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.nowEpoch = Date().timeIntervalSince1970
             }

@@ -1,8 +1,8 @@
 import Foundation
 
 struct AuthStatus: Codable {
-    let judge: JudgeAuth
-    let judgeAccounts: [JudgeAccountSlot]?
+    var judge: JudgeAuth
+    var judgeAccounts: [JudgeAccountSlot]?
     let gitcode: GitCodeAuth
 
     enum CodingKeys: String, CodingKey {
@@ -15,7 +15,7 @@ struct JudgeAccountSlot: Codable, Identifiable, Hashable {
     let id: String
     let label: String
     let accountHint: String?
-    let enabled: Bool
+    var enabled: Bool
     let isPrimary: Bool
     let loggedIn: Bool
     let sessionFile: String
@@ -38,7 +38,7 @@ struct JudgeAccountSlot: Codable, Identifiable, Hashable {
 }
 
 struct JudgeAuth: Codable {
-    let loggedIn: Bool
+    var loggedIn: Bool
     let sessionFile: String
     let baseUrl: String
     let userId: String?

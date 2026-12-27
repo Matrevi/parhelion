@@ -249,7 +249,7 @@ def run_bench(args: argparse.Namespace) -> int:
 
     if sub == "calibrate":
         extra = ["--title", args.problem] if args.problem else []
-        rc, parsed, raw_out = _call_bridge_subcmd(ws, "calibrate", extra, timeout=30.0)
+        rc, parsed, raw_out = _call_bridge_subcmd(ws, "calibrate", extra, timeout=600.0)
         invalidate_ttl_cache("scheduler_bridge")
         if rc == 0 and parsed is not None:
             print(json.dumps(parsed, ensure_ascii=False, indent=2) if args.json else f"Calibrated {args.problem or 'all'}: {json.dumps(parsed, ensure_ascii=False)}")
@@ -297,7 +297,11 @@ def run_bench(args: argparse.Namespace) -> int:
                 extra += ["--review", args.review]
         elif getattr(args, "sha", None):
             extra += ["--sha", args.sha]
-        rc, parsed, raw_out = _call_bridge_subcmd(ws, sub, extra, timeout=180.0)
+        if sub == "backfill":
+            extra += ["--npu-host", cfg.get("npu_ssh_host") or "npu"]
+        # A cold B0 build alone can exceed 180s. Allow for device wait, profiling
+        # and the per-problem calibration after the remote job finishes.
+        rc, parsed, raw_out = _call_bridge_subcmd(ws, sub, extra, timeout=750.0 if sub == "backfill" else 180.0)
         if sub == "verify-escape" and rc == 0 and parsed and parsed.get("ok"):
             from ..knowledge.bugs import sync_bugs
             sync_bugs(ws)

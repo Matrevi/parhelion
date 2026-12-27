@@ -120,7 +120,19 @@ def build_problem_calibration(
 
     cov_grid = _inspect_coverage_grid(repo_dir)
     if isinstance(disk_cal, dict) and disk_cal.get("strata"):
-        merged = dict(disk_cal)
+        # Omit large raw per-observation/per-bucket tables already persisted in calibration.json;
+        # the snapshot only carries summary fields, strata, coverage grid, and recent residual events.
+        heavy_keys = (
+            "observation_ledger",
+            "buckets",
+            "calibration_sample_excluded",
+            "bucket_correlations",
+            "observed_min_tau",
+            "bucket_pair_counts",
+        )
+        merged = {k: v for k, v in disk_cal.items() if k not in heavy_keys}
+        if isinstance(merged.get("high_residual_events"), list) and len(merged["high_residual_events"]) > 8:
+            merged["high_residual_events"] = merged["high_residual_events"][-8:]
         merged.setdefault("mae_pts", mae_pts)
         merged.setdefault("last_predicted_score", last_pred)
         merged.setdefault("last_residual_pts", last_res)

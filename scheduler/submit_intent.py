@@ -84,6 +84,47 @@ def queue_rows(workspace: pathlib.Path) -> list[dict[str, Any]]:
     return _read_jsonl(pathlib.Path(workspace) / "results" / "submit-queue.jsonl")
 
 
+_QUEUE_INDEX_CACHE: dict[str, tuple[tuple[int, int], dict[tuple[str, str], list[dict[str, Any]]]]] = {}
+_OUTCOME_DONE_CACHE: dict[str, tuple[tuple[int, int], set[tuple[str, str, str]]]] = {}
+
+
+def _queue_index(workspace: pathlib.Path) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    path = pathlib.Path(workspace) / "results" / "submit-queue.jsonl"
+    try:
+        stat = path.stat()
+        sig = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return {}
+    hit = _QUEUE_INDEX_CACHE.get(str(path))
+    if hit and hit[0] == sig:
+        return hit[1]
+    index: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for rec in _read_jsonl(path):
+        key = (str(rec.get("title") or ""), _short(rec.get("sha")))
+        if key[0] and key[1]:
+            index.setdefault(key, []).append(rec)
+    _QUEUE_INDEX_CACHE[str(path)] = (sig, index)
+    return index
+
+
+def _outcome_done_set(workspace: pathlib.Path) -> set[tuple[str, str, str]]:
+    path = pathlib.Path(workspace) / "results" / "submit-queue-outcome.jsonl"
+    try:
+        stat = path.stat()
+        sig = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return set()
+    hit = _OUTCOME_DONE_CACHE.get(str(path))
+    if hit and hit[0] == sig:
+        return hit[1]
+    done = {
+        (str(o.get("title") or ""), _short(o.get("sha")), str(o.get("queued_at") or ""))
+        for o in _read_jsonl(path)
+    }
+    _OUTCOME_DONE_CACHE[str(path)] = (sig, done)
+    return done
+
+
 def queued_intent(workspace: pathlib.Path, title: str, sha: str) -> str:
     """The intent of the *pending* queue row of this (title, SHA), or ``""``.
 
@@ -93,14 +134,14 @@ def queued_intent(workspace: pathlib.Path, title: str, sha: str) -> str:
     short = _short(sha)
     if not short:
         return ""
-    done = {(str(o.get("title") or ""), _short(o.get("sha")), str(o.get("queued_at") or ""))
-            for o in _read_jsonl(pathlib.Path(workspace) / "results" / "submit-queue-outcome.jsonl")}
+    recs = _queue_index(workspace).get((title, short))
+    if not recs:
+        return ""
+    done = _outcome_done_set(workspace)
     found = ""
-    for rec in queue_rows(workspace):
+    for rec in recs:
         intent = str(rec.get("intent") or "").strip().lower()
-        if not intent or intent not in INTENTS or str(rec.get("title") or "") != title:
-            continue
-        if _short(rec.get("sha")) != short:
+        if not intent or intent not in INTENTS:
             continue
         if (title, short, str(rec.get("queued_at") or "")) in done:
             continue
@@ -130,9 +171,9 @@ def receipt_intent(workspace: pathlib.Path, row: dict[str, Any]) -> str:
     title, short = str(row.get("title") or ""), _short(row.get("sha"))
     queued_at = str(row.get("queued_at") or "")
     best = ""
-    for rec in queue_rows(workspace):
+    for rec in _queue_index(workspace).get((title, short), ()):
         intent = str(rec.get("intent") or "").strip().lower()
-        if intent not in INTENTS or str(rec.get("title") or "") != title or _short(rec.get("sha")) != short:
+        if intent not in INTENTS:
             continue
         if queued_at and str(rec.get("queued_at") or "") == queued_at:
             return intent
@@ -152,9 +193,7 @@ def forced(row: dict[str, Any], workspace: pathlib.Path | None = None) -> bool:
         return False
     title, short, queued_at = str(row.get("title") or ""), _short(row.get("sha")), str(row.get("queued_at") or "")
     matched, all_forced = [], True
-    for rec in queue_rows(workspace):
-        if str(rec.get("title") or "") != title or _short(rec.get("sha")) != short:
-            continue
+    for rec in _queue_index(workspace).get((title, short), ()):
         if queued_at and str(rec.get("queued_at") or "") == queued_at:
             return bool(rec.get("force"))
         matched.append(bool(rec.get("force")))

@@ -17,7 +17,7 @@ from typing import Any, Callable, Iterator
 from ..config import CONFIG_DIR, DEFAULT_CONFIG, SESSIONS_DIR, ConfigRepository, _resolve_parhelion_home, parse_iso, read_json, read_jsonl, utc_now
 from ..device_env import device_text
 from ..ipc_bridge import invoke_bridge, merge_bridge_enrichment
-from ..services.auth_service import get_auth_status, list_judge_accounts
+from ..services.auth_service import get_auth_status, list_judge_accounts, read_judge_status
 from ..services.backfill_status_service import probe_backfill_compact
 from ..services.board_refresh_service import refresh_if_stale_async
 from ..services.contest_service import resolve_workspace_meta
@@ -132,6 +132,7 @@ class _WorkspaceStateEntry:
         self.cold_computed_at: float = 0.0
         self.problems_by_title: dict[str, dict[str, Any]] = {}
         self.invalidated_gen: int = 0
+        self._auth_gen: int = 0
         self._recomputing: bool = False
         self._recomputing_count: int = 0
         self._recompute_seq: int = 0
@@ -248,11 +249,46 @@ class _WorkspaceStateEntry:
             self._last_fp_check = 0.0
         self._problem_paths = None
 
+    def refresh_auth_in_place(self) -> str:
+        """Immediately patch Judge auth slots into the cached cold snapshot (< 5ms) and schedule async refresh."""
+        judge = read_judge_status()
+        accounts = list_judge_accounts()
+        changed = False
+        with self._lock:
+            self._auth_gen += 1
+            self.invalidated_gen += 1
+            self.cold_fingerprint = ""
+            self._cached_hot_sig = ""
+            self._last_fp_check = 0.0
+            if self.cold_payload is not None:
+                payload = dict(self.cold_payload)
+                auth = dict(payload.get("auth") or {})
+                auth["judge"] = judge
+                auth["judge_accounts"] = accounts
+                payload["auth"] = auth
+                auth_digest = hashlib.sha256(
+                    json.dumps(auth, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+                ).hexdigest()[:16]
+                prefix = (self.cold_etag.split("-", 1)[0] or "auth")[:12]
+                new_etag = f"{prefix}-{auth_digest}"
+                changed = new_etag != self.cold_etag
+                self.cold_payload = payload
+                self.cold_json_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.cold_etag = new_etag
+            etag = self.cold_etag
+        if changed and self._on_cold_updated is not None:
+            try:
+                self._on_cold_updated()
+            except Exception:
+                pass
+        self.ensure_cold_fresh(synchronous=False)
+        return etag
+
     def ensure_cold_fresh(
         self,
         *,
         synchronous: bool = False,
-        max_age_sec: float = 30.0,
+        max_age_sec: float = 180.0,
         receipt_trigger: _ReceiptTrigger | None = None,
     ) -> None:
         now_m = time.monotonic()
@@ -340,11 +376,22 @@ class _WorkspaceStateEntry:
             except TypeError:
                 payload["scheduler"]["board_freshness"] = refresh_if_stale_async(self.workspace)
 
+            with self._lock:
+                auth_gen_before = self._auth_gen
             payload["auth"] = get_auth_status(use_cache=True)
             payload["skills"] = get_skills_status()
             payload["workspaces"] = cfg.get("workspaces", [str(self.workspace)])
             payload["language"] = cfg.get("language", "zh")
             reconcile_sync_errors_async(self.workspace, on_reconciled=self.invalidate)
+
+            # Re-read fast local Judge auth if an in-place auth patch landed during this recompute.
+            with self._lock:
+                auth_changed = self._auth_gen != auth_gen_before
+                if auth_changed:
+                    auth_gen_before = self._auth_gen
+            if auth_changed:
+                payload["auth"]["judge"] = read_judge_status()
+                payload["auth"]["judge_accounts"] = list_judge_accounts()
 
             # Compute a deterministic content digest excluding tick-volatile fields so periodic timer ticks
             # do not spuriously rotate `cold_etag` when nothing meaningful changed.
@@ -358,11 +405,20 @@ class _WorkspaceStateEntry:
 
             changed = False
             with self._lock:
-                # Monotonic commit guard: never let an older/pre-invalidation background recompute roll back
-                # a newer `cold_etag` / `cold_payload`.
+                # Monotonic commit guard: never let an older recompute overwrite a newer committed one,
+                # but do not starve the cache when rapid invalidations arrive while a recompute is in flight;
+                # keep `cold_fingerprint = ""` when superseded so the follow-up recompute still runs.
                 superseded_seq = seq > 0 and seq < self._applied_seq
                 superseded_gen = start_gen is not None and start_gen != self.invalidated_gen
-                if not superseded_seq and (not superseded_gen or self.cold_payload is None):
+                if not superseded_seq:
+                    if self._auth_gen != auth_gen_before:
+                        payload["auth"]["judge"] = read_judge_status()
+                        payload["auth"]["judge_accounts"] = list_judge_accounts()
+                        auth_digest = hashlib.sha256(
+                            json.dumps(payload["auth"], ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+                        ).hexdigest()[:16]
+                        etag = f"{target_fp[:12]}-{auth_digest}"
+                        raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                     changed = etag != self.cold_etag
                     self.cold_payload = payload
                     self.cold_json_bytes = raw_bytes
@@ -382,9 +438,18 @@ class _WorkspaceStateEntry:
         except Exception:
             pass
         finally:
+            needs_followup = False
             with self._lock:
                 self._recomputing_count = max(0, self._recomputing_count - 1)
                 self._recomputing = self._recomputing_count > 0
+                if (
+                    not self._recomputing
+                    and start_gen is not None
+                    and start_gen != self.invalidated_gen
+                ):
+                    needs_followup = True
+            if needs_followup:
+                self.ensure_cold_fresh(synchronous=False)
 
     def get_snapshot_response(
         self,
@@ -1017,12 +1082,15 @@ class WorkspaceStateCache:
         except Exception:
             pass
 
-    def invalidate(self, workspace: Path | None = None) -> str:
+    def invalidate(self, workspace: Path | None = None, *, synchronous: bool = True) -> str:
         ent = self._entry(workspace)
         ent.invalidate()
-        ent.ensure_cold_fresh(synchronous=True)
+        ent.ensure_cold_fresh(synchronous=synchronous)
         with ent._lock:
             return ent.cold_etag
+
+    def refresh_auth(self, workspace: Path | None = None) -> str:
+        return self._entry(workspace).refresh_auth_in_place()
 
     def get_problems_by_title(self, workspace: Path | None = None) -> dict[str, dict[str, Any]]:
         ent = self._entry(workspace)

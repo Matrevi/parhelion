@@ -421,6 +421,10 @@ _PERF_FLAG_PRIORITY: tuple[str, ...] = ("--cases", "--filter", "--case-filter", 
 #: rows the estimator parses directly; that is the exact modality the baseline logs used,
 #: so kperf always outranks `perf.py` (whose `exec p50=` table is not a paired timing).
 KPERF_TOOL = "kperf"
+PERF_MSPROF_TOOL = "perf_msprof"
+KERNEL_PERF_TOOL = "kernel_perf"
+MSPROF_BENCH_TOOL = "msprof_bench"
+MSPROF_SPECTRUM_TOOL = "msprof-spectrum"
 PERF_TOOL = "perf"
 
 
@@ -468,7 +472,85 @@ def build_measurement_plan(
             return {**base, "flag": flag, "mode": "kperf_filter", "runs": [[flag, ",".join(buckets)]]}
         return {**base, "flag": None, "mode": "kperf_full", "runs": [[]]}
     perf = repo_dir / "validation" / "perf.py"
-    src = perf.read_text(errors="replace") if perf.is_file() else ""
+    perf_src = perf.read_text(errors="replace") if perf.is_file() else ""
+    perf_k = repo_dir / "validation" / "perf_kernel.py"
+    perf_k_src = perf_k.read_text(errors="replace") if perf_k.is_file() else ""
+    msprof_bench = repo_dir / "validation" / "msprof_bench.py"
+    msprof_bench_src = msprof_bench.read_text(errors="replace") if msprof_bench.is_file() else ""
+
+    def _covers(blob: str) -> bool:
+        return all(bool(harness_names_case(blob, b)) for b in buckets)
+
+    if msprof_bench.is_file() and _covers(msprof_bench_src):
+        src = msprof_bench_src
+        base = {
+            "tool": MSPROF_BENCH_TOOL,
+            "supports_device": "--device" in src,
+            "uses_root": "--root" in src,
+        }
+        if "--single-session" in src:
+            return {**base, "flag": "--single-session", "mode": "msprof_bench_single", "runs": [["--single-session"]]}
+        return {**base, "flag": None, "mode": "msprof_bench_full", "runs": [[]]}
+
+    perf_msprof = repo_dir / "validation" / "perf_msprof.py"
+    if perf_msprof.is_file() and (not msprof_bench.is_file() or _covers(perf_msprof.read_text(errors="replace") + "\n" + perf_k_src)):
+        src = perf_msprof.read_text(errors="replace")
+        base = {
+            "tool": PERF_MSPROF_TOOL,
+            "supports_device": "--device" in src,
+            "uses_root": "--root" in src,
+        }
+        if "--batch" in src and "--cases" in src:
+            return {**base, "flag": "--cases", "mode": "perf_msprof_batch", "runs": [["--batch", "--cases", ",".join(buckets)]]}
+        return {**base, "flag": "--case", "mode": "perf_msprof_case", "runs": [["--case", b] for b in buckets[: max(1, max_runs)]]}
+
+    kernel_perf = repo_dir / "validation" / "kernel_perf.py"
+    if kernel_perf.is_file():
+        src = kernel_perf.read_text(errors="replace")
+        base = {
+            "tool": KERNEL_PERF_TOOL,
+            "supports_device": "--device" in src,
+            "uses_root": "--root" in src,
+        }
+        if "--cases" in src and "nargs" in src:
+            return {**base, "flag": "--cases", "mode": "kernel_perf_nargs", "runs": [["--cases", *buckets]]}
+        if "--cases" in src:
+            return {**base, "flag": "--cases", "mode": "kernel_perf_csv", "runs": [["--cases", ",".join(buckets)]]}
+        return {**base, "flag": "--case", "mode": "kernel_perf_case", "runs": [["--case", b] for b in buckets[: max(1, max_runs)]]}
+
+    if msprof_bench.is_file():
+        src = msprof_bench_src
+        base = {
+            "tool": MSPROF_BENCH_TOOL,
+            "supports_device": "--device" in src,
+            "uses_root": "--root" in src,
+        }
+        if "--single-session" in src:
+            return {**base, "flag": "--single-session", "mode": "msprof_bench_single", "runs": [["--single-session"]]}
+        return {**base, "flag": None, "mode": "msprof_bench_full", "runs": [[]]}
+
+    msprof_spectrum = repo_dir / "validation" / "msprof-spectrum.sh"
+    bench_spectrum = repo_dir / "validation" / "bench_spectrum.py"
+    if msprof_spectrum.is_file() and bench_spectrum.is_file():
+        return {
+            "tool": MSPROF_SPECTRUM_TOOL,
+            "flag": None,
+            "mode": "msprof_spectrum_batch",
+            "runs": [[]],
+            "supports_device": False,
+            "uses_root": False,
+        }
+
+    src = perf_src
+    if "--run-msprof-batch" in src:
+        return {
+            "tool": PERF_TOOL,
+            "flag": "--run-msprof-batch",
+            "mode": "msprof_batch",
+            "runs": [["--run-msprof-batch", ",".join(buckets)]],
+            "supports_device": "--device" in src,
+            "uses_root": "--root" in src,
+        }
     plan = build_perf_plan(src, buckets, max_runs=max_runs)
     return {"tool": PERF_TOOL, **plan, "supports_device": "--device" in src, "uses_root": "--root" in src}
 
@@ -695,6 +777,10 @@ env = dict(os.environ)
 env['GIT_TERMINAL_PROMPT'] = '0'
 env['OPSB_BACKFILL'] = '1'
 env['OPSB_BACKFILL_BUCKETS'] = ','.join(buckets)
+# Match the Q1 runner's profiler invocation when a harness uses fast_msprof.
+for field in ('profiler_bin', 'profiler_acl_flag'):
+    if cfg.get(field):
+        env.setdefault('OPSB_DEVICE_' + field.upper(), str(cfg[field]))
 set_env = '@@TOOLCHAIN_DIR@@/set_env.sh'
 soc = None
 try:
@@ -783,7 +869,10 @@ plan_runs = cfg.get('perf_runs')
 plan_mode = cfg.get('perf_mode') or 'full_spectrum'
 if not isinstance(plan_runs, list) or not plan_runs:
     plan_runs, plan_mode = ([[]], 'full_spectrum')
-tool_name = '%s.py' % tool
+tool_name = 'msprof-spectrum.sh' if tool == 'msprof-spectrum' else ('%s.py' % tool)
+if buckets:
+    env['CONCATD_SPECTRUM_CASES'] = ','.join(buckets)
+    env['CONFUSION_SPECTRUM_CASES'] = ','.join(buckets)
 uses_root = bool(cfg.get('uses_root'))
 # The bucket shapes may postdate the baseline commit, so its own `validation/` harness can
 # lack them.  Run the *current* harness against the *baseline* build via `--root` (the same
@@ -793,6 +882,7 @@ src_tool = repo / 'validation' / tool_name
 wt_tool = wt / 'validation' / tool_name
 tool_path = None
 res['harness_source'] = 'worktree'
+harness_files = cfg.get('harness_files') if isinstance(cfg.get('harness_files'), dict) else {}
 
 
 def ids_known(path, ids):
@@ -803,7 +893,31 @@ def ids_known(path, ids):
     return all(i in txt for i in ids) if ids else True
 
 
-if uses_root and src_tool.is_file():
+def worktree_knows_all(vdir, ids):
+    if not ids:
+        return True
+    blob = ''
+    try:
+        for p in sorted(vdir.glob('*.py')):
+            blob += '\n' + p.read_text(errors='replace')
+    except Exception:
+        return False
+    return all(i in blob for i in ids)
+
+
+if harness_files and (not wt_tool.is_file() or not worktree_knows_all(wt / 'validation', buckets)):
+    try:
+        (wt / 'validation').mkdir(parents=True, exist_ok=True)
+        for fn, content in harness_files.items():
+            if isinstance(fn, str) and (fn.endswith('.py') or fn.endswith('.sh')) and '/' not in fn and isinstance(content, str):
+                (wt / 'validation' / fn).write_text(content, encoding='utf-8')
+        res['harness_source'] = 'injected_local'
+    except Exception:
+        res['harness_inject_error'] = 'local_inject_failed'
+
+if res['harness_source'] == 'injected_local' and wt_tool.is_file():
+    tool_path = wt_tool
+elif uses_root and src_tool.is_file() and worktree_knows_all(repo / 'validation', buckets):
     tool_path = src_tool
     res['harness_source'] = 'repo_with_root'
 else:
@@ -919,8 +1033,9 @@ rc_last = None
 try:
     with log_path.open('w', encoding='utf-8') as log_f:
         for run_args in plan_runs:
-            argv = ['python3', str(tool_path)] + [str(a) for a in run_args]
-            if uses_root and str(tool_path).startswith(str(repo)):
+            runner_bin = 'bash' if str(tool_path).endswith('.sh') else 'python3'
+            argv = [runner_bin, str(tool_path)] + [str(a) for a in run_args]
+            if uses_root:
                 argv += ['--root', str(wt)]
             if supports_device:
                 # `@@VISIBLE_ENV@@` already masks us onto this die, so the
@@ -1625,8 +1740,13 @@ class BackfillScheduler:
                 if modality == "profiler":
                     if (
                         "KPERF_JSON" in raw_timing_blob
+                        or "KERNEL_JSON" in raw_timing_blob
+                        or "KERNEL_PERF" in raw_timing_blob
                         or "fast_profiler" in raw_timing_blob
-                        or "profiler_bench" in str((runner_plan or {}).get("tool") or "")
+                        or any(
+                            tk in str((runner_plan or {}).get("tool") or "")
+                            for tk in ("profiler_bench", "msprof_bench", "perf_msprof", "kernel_perf")
+                        )
                     ):
                         bf_profiler_regime = "fast_single_session_l0"
                     else:
@@ -1866,6 +1986,16 @@ class BackfillScheduler:
             [str(b) for b in job["buckets"]],
             max_runs=int(cfg.max_runs_per_session),
         )
+        harness_files: dict[str, str] = {}
+        vdir = repo_dir / "validation"
+        if vdir.is_dir():
+            for pat in ("*.py", "*.sh"):
+                for hp in sorted(vdir.glob(pat)):
+                    try:
+                        if hp.stat().st_size <= 262144:
+                            harness_files[hp.name] = hp.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
         return {
             "title": job["title"],
             "sha": job["baseline_sha"],
@@ -1882,6 +2012,9 @@ class BackfillScheduler:
             "perf_flag": plan.get("flag"),
             "perf_mode": plan.get("mode"),
             "perf_runs": plan.get("runs") or [[]],
+            "harness_files": harness_files,
+            "profiler_bin": _dev("profiler_bin"),
+            "profiler_acl_flag": _dev("profiler_acl_flag"),
             "bucket_count": len(job["buckets"]),
             "session_key": job["session_key"],
             "budget_sec": round(self.est_session_sec() + (0.0 if self.build_cache_hit(job) else cfg.est_build_sec), 1),

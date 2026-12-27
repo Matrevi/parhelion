@@ -21,6 +21,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
@@ -85,6 +86,65 @@ class RichTelemetryAndDenoisingTest(unittest.TestCase):
         aliased = apply_proxy_aliases({"bf16_mid": 4.2, "other": 5.0}, ["bf16_mid_proxy", "other"])
         self.assertEqual(aliased["bf16_mid_proxy"], 4.2)
         self.assertEqual(aliased["bf16_mid"], 4.2)
+
+
+class StrictPerformanceIdsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.title = "Slim"
+        self.sha = "a" * 40
+        self.buckets = [{"id": "tiny"}, {"id": "odd"}]
+        self.spec = {"strict_perf_ids": True, "hidden_buckets": self.buckets,
+                     "public_anchors": [{"id": "P1", "profiler_id": "sample"}]}
+        self.cal = BenchmarkCalibrator(self.root, specs_root=self.root / "specs")
+        self.cal._perf_spec_cache[self.title] = self.spec
+        self.cal.backfill = False
+
+    def _log(self, sha, names):
+        d = self.root / "results" / self.title / sha
+        d.mkdir(parents=True)
+        (d / "result.json").write_text(json.dumps({"exit_code": 0, "profiler_regime": "fast_single_session_l0"}))
+        rows = [{"case": name, "median_us": 3.5, "min_us": 3.4, "max_us": 3.6, "block_dim": 1}
+                for name in names]
+        (d / "validation.log").write_text(f"RUNTIME_SOC={SOC}\nKPERF_JSON {json.dumps(rows)}\n")
+
+    def test_strict_logs_and_backfill(self):
+        self._log(self.sha, ["tiny", "sample", "huge"])
+        bf = {"cases": {"tiny": 55., "odd": 4., "tail": 9.}}
+        with patch.object(self.cal, "_backfill_pairings", return_value=bf):
+            tel = self.cal._extract_full_telemetry(self.title, self.sha, allow_future_siblings=False)
+        self.assertEqual(tel["raw_cases"], {"tiny": 3.5, "odd": 4.})
+        self.assertEqual(set(tel["robust_cases"]), {"tiny", "odd"})
+        for key in ("min_cases", "max_cases", "block_dims"):
+            self.assertEqual(set(tel[key]), {"tiny"})
+        self.assertIn("tail", bf["cases"])
+
+    def test_fast_backfill_only(self):
+        bf = {"profiler_regime": "fast_single_session_l0", "cases": {"tiny": 3., "sample": 5., "odd_proxy": 6.}}
+        with patch.object(self.cal, "_backfill_pairings", return_value=bf):
+            tel = self.cal._extract_full_telemetry(self.title, self.sha)
+            matched, *_ = self.cal._extract_bucket_timings(self.title, self.sha, self.buckets)
+        self.assertEqual(tel["robust_cases"], {"tiny": 3.})
+        self.assertEqual(matched, {"tiny": 3.})
+
+    def test_complete_same_source_log_wins_for_live_only(self):
+        self._log(self.sha, ["sample", "tiny", "retired_a", "retired_b"])
+        self._log("b" * 40, ["tiny", "odd"])
+        with patch("scheduler.calibration._code_fingerprint", return_value="identical"):
+            tel = self.cal._extract_full_telemetry(self.title, self.sha)
+            matched, *_ = self.cal._extract_bucket_timings(self.title, self.sha, self.buckets)
+            historic = self.cal._extract_full_telemetry(self.title, self.sha, allow_future_siblings=False)
+        self.assertEqual(set(tel["robust_cases"]), {"tiny", "odd"})
+        self.assertEqual(set(matched), {"tiny", "odd"})
+        self.assertEqual(set(historic["robust_cases"]), {"tiny"})
+
+    def test_without_opt_in_extras_stay_visible(self):
+        del self.spec["strict_perf_ids"]
+        self._log(self.sha, ["tiny", "sample", "huge"])
+        tel = self.cal._extract_full_telemetry(self.title, self.sha)
+        self.assertEqual(set(tel["robust_cases"]), {"tiny", "sample", "huge"})
 
 
 class ThermalDriftCancellationTest(unittest.TestCase):

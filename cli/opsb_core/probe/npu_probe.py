@@ -672,13 +672,22 @@ def build_snapshot() -> dict[str, Any]:
             except Exception:
                 continue
 
-    die_session: dict[str, Any] = {}
+    die_sessions: dict[int, dict[str, Any]] = {}
     sess_file = opsb_home / "die_session.json"
     if sess_file.is_file():
         try:
-            die_session = json.loads(sess_file.read_text()) or {}
+            ds = json.loads(sess_file.read_text()) or {}
+            if isinstance(ds, dict):
+                die_sessions[int(ds.get("die", 0))] = ds
         except Exception:
-            die_session = {}
+            pass
+    for sf in sorted(opsb_home.glob("die_session_*.json")):
+        try:
+            ds = json.loads(sf.read_text()) or {}
+            if isinstance(ds, dict):
+                die_sessions[int(ds.get("die", 0))] = ds
+        except Exception:
+            continue
 
     die_holders: dict[int, int] = {}  # die_idx -> root lock holder pid
     waiting_roots: set[int] = set()
@@ -728,10 +737,11 @@ def build_snapshot() -> dict[str, Any]:
     tasks: list[dict[str, Any]] = []
     die_locks_info: list[dict[str, Any]] = []
 
-    # Check die 0 (and die 1 if present)
-    max_dies = max(1, len(npu.get("devices", [])))
+    # Check all detected dies (and any lock-held higher die index)
+    max_dies = max(1, len(npu.get("devices", [])), (max(die_holders.keys()) + 1) if die_holders else 1)
     for die_idx in range(max_dies):
         h_pid = die_holders.get(die_idx)
+        die_session = die_sessions.get(die_idx) or {}
         if h_pid is not None and h_pid in procs:
             tree = holder_trees.get(die_idx, [h_pid])
             prob, sha = infer_problem_and_sha(tree, procs)

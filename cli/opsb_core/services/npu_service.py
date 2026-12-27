@@ -1,6 +1,8 @@
 """Multiplexed SSH NPU telemetry client & Mac-side waiting task correlator."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 import subprocess
@@ -12,13 +14,55 @@ from ..device_env import device_env_exports
 
 PROBE_PATH = Path(__file__).resolve().parents[1] / "probe" / "npu_probe.py"
 STREAM_PROBE_PATH = Path(__file__).resolve().parents[1] / "probe" / "npu_stream_probe.py"
+RUNTIME_DIR = Path(__file__).resolve().parents[3] / "runtime" / "npu_runtime"
+RUNTIME_SYNC_FILES = (
+    "arena_cache.py",
+    "arena_accel.py",
+    "sitecustomize.py",
+    "fast_profiler.py",
+)
 SSH_CONTROL_OPTS = [
     "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=4",
+    "-o", "ConnectTimeout=6",
+    "-o", "ServerAliveInterval=10",
+    "-o", "ServerAliveCountMax=2",
+    "-o", "TCPKeepAlive=yes",
     "-o", "ControlMaster=auto",
     "-o", "ControlPersist=120",
     "-o", "ControlPath=/tmp/opsb-ssh-%C",
 ]
+
+
+def runtime_bundle_files() -> tuple[str, dict[str, str]]:
+    """Return `(sha256[:16], {filename: utf8_text})` for `~/.opsb/runtime/*` self-healing."""
+    files: dict[str, str] = {}
+    h = hashlib.sha256()
+    if RUNTIME_DIR.is_dir():
+        for name in RUNTIME_SYNC_FILES:
+            fp = RUNTIME_DIR / name
+            if fp.is_file():
+                text = fp.read_text(encoding="utf-8")
+                files[name] = text
+                h.update(name.encode("utf-8"))
+                h.update(b"\0")
+                h.update(text.encode("utf-8"))
+                if name == "fast_profiler.py":
+                    files["fast_msprof.py"] = text
+    return (h.hexdigest()[:16] if files else ""), files
+
+
+def evict_control_master(host: str) -> None:
+    """Close a stale/poisoned OpenSSH ControlMaster socket for `host`."""
+    try:
+        subprocess.run(
+            ["ssh", "-O", "exit", "-o", "ControlPath=/tmp/opsb-ssh-%C", "-o", "BatchMode=yes", "--", host],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except Exception:
+        pass
 
 
 def _parse_etime_sec(etime: str) -> int:
@@ -158,33 +202,53 @@ def poll_npu_telemetry(host: str, problems_by_title: dict[str, dict[str, Any]] |
         "elif [ -f ~/.opsb/npu_probe.py ]; then python3 ~/.opsb/npu_probe.py; "
         "else python3 -; fi"
     )
+    probe_src = PROBE_PATH.read_text(encoding="utf-8")
     t0 = time.monotonic()
-    try:
-        proc = subprocess.run(
-            ["ssh", *SSH_CONTROL_OPTS, host, remote_cmd],
-            input=PROBE_PATH.read_text(encoding="utf-8"),
-            capture_output=True,
-            text=True,
-            timeout=6.5,
-        )
-        rtt_ms = round((time.monotonic() - t0) * 1000, 1)
-        if proc.returncode != 0:
+    proc = None
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(
+                ["ssh", *SSH_CONTROL_OPTS, host, remote_cmd],
+                input=probe_src,
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+            )
+            if proc.returncode == 255 and attempt == 0:
+                evict_control_master(host)
+                continue
+            rtt_ms = round((time.monotonic() - t0) * 1000, 1)
+            if proc.returncode != 0:
+                if proc.returncode == 255:
+                    evict_control_master(host)
+                return {
+                    "online": False,
+                    "ssh_host": host,
+                    "rtt_ms": rtt_ms,
+                    "error": (proc.stderr or proc.stdout).strip()[:220] or f"SSH exit {proc.returncode}",
+                    "die_locks": [],
+                    "tasks": [],
+                }
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+            data["rtt_ms"] = rtt_ms
+            break
+        except Exception as exc:
+            if attempt == 0 and isinstance(exc, subprocess.TimeoutExpired):
+                evict_control_master(host)
             return {
                 "online": False,
                 "ssh_host": host,
-                "rtt_ms": rtt_ms,
-                "error": (proc.stderr or proc.stdout).strip()[:220] or f"SSH exit {proc.returncode}",
+                "rtt_ms": round((time.monotonic() - t0) * 1000, 1),
+                "error": str(exc)[:220],
                 "die_locks": [],
                 "tasks": [],
             }
-        data = json.loads(proc.stdout.strip().splitlines()[-1])
-        data["rtt_ms"] = rtt_ms
-    except Exception as exc:
+    else:
         return {
             "online": False,
             "ssh_host": host,
             "rtt_ms": round((time.monotonic() - t0) * 1000, 1),
-            "error": str(exc)[:220],
+            "error": "SSH probe failed",
             "die_locks": [],
             "tasks": [],
         }
@@ -193,48 +257,94 @@ def poll_npu_telemetry(host: str, problems_by_title: dict[str, dict[str, Any]] |
 
 
 def deploy_probe(host: str) -> dict[str, Any]:
-    import base64
-
     p_b64 = base64.b64encode(PROBE_PATH.read_bytes()).decode("ascii")
     s_b64 = base64.b64encode(STREAM_PROBE_PATH.read_bytes()).decode("ascii")
+    rt_hash, rt_files = runtime_bundle_files()
+    rt_b64 = {name: base64.b64encode(text.encode("utf-8")).decode("ascii") for name, text in rt_files.items()}
     remote_py = (
-        "import base64, os, pathlib\n"
+        "import base64, fcntl, os, pathlib\n"
         "d = pathlib.Path.home() / '.opsb'\n"
         "d.mkdir(parents=True, exist_ok=True)\n"
         f"p = d / 'npu_probe.py'; p.write_bytes(base64.b64decode({p_b64!r})); os.chmod(p, 0o755)\n"
         f"s = d / 'npu_stream_probe.py'; s.write_bytes(base64.b64decode({s_b64!r})); os.chmod(s, 0o755)\n"
+        f"rt_files = {rt_b64!r}\n"
+        f"rt_hash = {rt_hash!r}\n"
+        "if rt_files:\n"
+        "    rt = d / 'runtime'\n"
+        "    rt.mkdir(parents=True, exist_ok=True)\n"
+        "    with (d / 'runtime.lock').open('a') as lf:\n"
+        "        fcntl.flock(lf, fcntl.LOCK_EX)\n"
+        "        for name, b64 in rt_files.items():\n"
+        "            dst = rt / name\n"
+        "            tmp = rt / f'.{name}.tmp-{os.getpid()}'\n"
+        "            tmp.write_bytes(base64.b64decode(b64))\n"
+        "            os.chmod(tmp, 0o755 if name.startswith('fast_') else 0o644)\n"
+        "            os.replace(tmp, dst)\n"
+        "        if rt_hash:\n"
+        "            vtmp = rt / f'.version.tmp-{os.getpid()}'\n"
+        "            vtmp.write_text(rt_hash + '\\n', encoding='utf-8')\n"
+        "            os.replace(vtmp, rt / '.version')\n"
     )
     install_sh = device_env_exports() + "python3 - && python3 ~/.opsb/npu_stream_probe.py --once"
-    proc = subprocess.run(
-        ["ssh", *SSH_CONTROL_OPTS, host, install_sh],
-        input=remote_py,
-        capture_output=True,
-        text=True,
-        timeout=14.0,
-    )
-    if proc.returncode != 0:
-        return {"ok": False, "host": host, "error": (proc.stderr or proc.stdout).strip()[:240]}
+    proc = None
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(
+                ["ssh", *SSH_CONTROL_OPTS, host, install_sh],
+                input=remote_py,
+                capture_output=True,
+                text=True,
+                timeout=16.0,
+            )
+        except subprocess.TimeoutExpired as exc:
+            evict_control_master(host)
+            return {"ok": False, "host": host, "error": f"SSH deploy timed out: {exc}"}
+        if proc.returncode == 255 and attempt == 0:
+            evict_control_master(host)
+            continue
+        break
+    if proc is None or proc.returncode != 0:
+        if proc is not None and proc.returncode == 255:
+            evict_control_master(host)
+        err = (proc.stderr or proc.stdout).strip()[:240] if proc is not None else "SSH deploy failed"
+        return {"ok": False, "host": host, "error": err}
     snap = json.loads(proc.stdout.strip().splitlines()[-1])
+    installed = ["~/.opsb/npu_probe.py", "~/.opsb/npu_stream_probe.py"]
+    if rt_files:
+        installed.append("~/.opsb/runtime/*")
     return {
         "ok": True,
         "host": host,
         "installed_path": "~/.opsb/npu_stream_probe.py",
-        "installed_paths": ["~/.opsb/npu_probe.py", "~/.opsb/npu_stream_probe.py"],
+        "installed_paths": installed,
+        "runtime_synced": bool(rt_files),
+        "runtime_hash": rt_hash,
         "probe": snap,
     }
 
 
 def test_ssh_connectivity(host: str) -> dict[str, Any]:
     t0 = time.monotonic()
-    proc = subprocess.run(
-        ["ssh", *SSH_CONTROL_OPTS, host, "uname -sr && nproc"],
-        capture_output=True,
-        text=True,
-        timeout=6.0,
-    )
+    proc = None
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(
+                ["ssh", *SSH_CONTROL_OPTS, host, "uname -sr && nproc"],
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+            )
+        except subprocess.TimeoutExpired:
+            evict_control_master(host)
+            ms = round((time.monotonic() - t0) * 1000, 1)
+            return {"ok": False, "host": host, "latency_ms": ms, "info": "SSH connection timed out"}
+        if proc.returncode == 255 and attempt == 0:
+            evict_control_master(host)
+            continue
+        break
     ms = round((time.monotonic() - t0) * 1000, 1)
-    ok = proc.returncode == 0
-    info = proc.stdout.strip().replace("\n", " · ") if ok else (proc.stderr or proc.stdout).strip()[:200]
+    ok = bool(proc is not None and proc.returncode == 0)
+    info = proc.stdout.strip().replace("\n", " · ") if ok and proc else ((proc.stderr or proc.stdout).strip()[:200] if proc else "SSH failed")
     return {"ok": ok, "host": host, "latency_ms": ms, "info": info}
 
 

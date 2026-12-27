@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 
 def _default_workspace() -> Path:
     env_ws = os.environ.get("OPSB_WORKSPACE")
@@ -202,6 +204,7 @@ REMOTE_3PHASE = r'''
 import datetime, fcntl, glob, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
 cfg = json.load(sys.stdin)
+print('OPSB_REMOTE_STARTED', flush=True)
 exec(cfg.pop('lanes_source'))
 title = cfg['title']
 sha = cfg['sha']
@@ -250,6 +253,42 @@ opsb_home = pathlib.Path.home() / '.opsb'
 cpu_builds_dir = opsb_home / 'cpu_builds'
 runtime_dir = opsb_home / 'runtime'
 cpu_builds_dir.mkdir(parents=True, exist_ok=True)
+
+_rt_files = cfg.pop('runtime_files', None)
+_rt_hash = str(cfg.pop('runtime_hash', '') or '').strip()
+if isinstance(_rt_files, dict) and _rt_files:
+    try:
+        _ver_file = runtime_dir / '.version'
+        _need_sync = (not _ver_file.is_file()) or (_rt_hash and _ver_file.read_text(encoding='utf-8').strip() != _rt_hash)
+        if not _need_sync:
+            for _fname in _rt_files:
+                if not (runtime_dir / _fname).is_file():
+                    _need_sync = True
+                    break
+        if _need_sync:
+            runtime_dir.mkdir(parents=True, exist_ok=True)
+            with (opsb_home / 'runtime.lock').open('a') as _rlf:
+                fcntl.flock(_rlf, fcntl.LOCK_EX)
+                _still_needed = (not _ver_file.is_file()) or (_rt_hash and _ver_file.read_text(encoding='utf-8').strip() != _rt_hash)
+                if not _still_needed:
+                    for _fname in _rt_files:
+                        if not (runtime_dir / _fname).is_file():
+                            _still_needed = True
+                            break
+                if _still_needed:
+                    for _fname, _ftext in _rt_files.items():
+                        _dst = runtime_dir / _fname
+                        _tmp = runtime_dir / f'.{_fname}.tmp-{os.getpid()}'
+                        _tmp.write_text(_ftext, encoding='utf-8')
+                        os.chmod(_tmp, 0o755 if _fname.startswith('fast_') else 0o644)
+                        os.replace(_tmp, _dst)
+                    if _rt_hash:
+                        _vtmp = runtime_dir / f'.version.tmp-{os.getpid()}'
+                        _vtmp.write_text(_rt_hash + '\n', encoding='utf-8')
+                        os.replace(_vtmp, _ver_file)
+                    print(f'[RUNTIME] Auto-synced {len(_rt_files)} runtime file(s) to {runtime_dir} ({_rt_hash or "nohash"})', flush=True)
+    except Exception as _rt_exc:
+        print(f'[RUNTIME] Auto-sync warning: {_rt_exc}', flush=True)
 
 logdir = root.parent / (work_prefix + '-results') / title / sha
 logdir.mkdir(parents=True, exist_ok=True)
@@ -319,18 +358,35 @@ try:
         def run_git(*args, **kw):
             return subprocess.check_output(args, text=True, env=env, **kw).strip()
 
+        def run_git_network(cmd):
+            git_env = env.copy()
+            git_env.setdefault('GIT_HTTP_LOW_SPEED_LIMIT', '1000')
+            git_env.setdefault('GIT_HTTP_LOW_SPEED_TIME', '30')
+            last_err = None
+            for attempt in range(3):
+                try:
+                    subprocess.run(cmd, env=git_env, check=True)
+                    return
+                except subprocess.CalledProcessError as exc:
+                    last_err = exc
+                    if attempt < 2:
+                        delay = 2 * (attempt + 1)
+                        print(f'[NET] git network command failed (rc={exc.returncode}), retrying in {delay}s...', flush=True)
+                        time.sleep(delay)
+            raise last_err
+
         if repo.exists() and not (repo / '.git').is_dir():
             backup = root.parent / (work_prefix + '-pre-git-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
             backup.mkdir(exist_ok=True)
             repo.rename(backup / title)
             print('Preserved previous directory:', backup / title, flush=True)
         if not repo.exists():
-            subprocess.run(['git', '-c', 'credential.helper=', 'clone', cfg['url'], str(repo)], env=env, check=True)
+            run_git_network(['git', '-c', 'credential.helper=', 'clone', cfg['url'], str(repo)])
         if run_git('git', '-C', str(repo), 'remote', 'get-url', 'origin') != cfg['url']:
             raise RuntimeError('Unexpected server origin')
         if run_git('git', '-C', str(repo), 'status', '--porcelain'):
             raise RuntimeError('Server checkout has local changes')
-        subprocess.run(['git', '-C', str(repo), '-c', 'credential.helper=', 'fetch', 'origin', '--prune'], env=env, check=True)
+        run_git_network(['git', '-C', str(repo), '-c', 'credential.helper=', 'fetch', 'origin', '--prune'])
         subprocess.run(['git', '-C', str(repo), '-c', 'credential.helper=', 'checkout', '--detach', '--force', sha], env=env, check=True)
         if run_git('git', '-C', str(repo), 'rev-parse', 'HEAD') != sha:
             raise RuntimeError('Server HEAD differs from the requested SHA')
@@ -777,7 +833,9 @@ def am_top_ticket():
 
 legacy_lock = (root.parent / (work_prefix + '-validation.lock')).open('a')
 fcntl.flock(legacy_lock, fcntl.LOCK_SH)
-devices = int(os.environ.get('TASK_DEVICES', '1'))
+_davinci_devs = sorted(p for p in glob.glob('/dev/davinci[0-9]*') if re.search(r'/dev/davinci\d+$', p))
+_detected_devices = max(1, len(_davinci_devs))
+devices = max(1, int(os.environ.get('TASK_DEVICES') or _detected_devices))
 wait_budget = int(os.environ.get('TASK_LOCK_WAIT', '3600')) * 60
 deadline = time.monotonic() + wait_budget
 slot = None
@@ -814,7 +872,7 @@ die_idx, die_handle = slot
 die_t0 = time.monotonic()
 die_started_epoch = round(time.time(), 3)
 die_started_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-die_sess_file = opsb_home / 'die_session.json'
+die_sess_file = opsb_home / (f'die_session_{die_idx}.json' if die_idx > 0 else 'die_session.json')
 case_progress = None
 
 def write_die_session(substage):
@@ -1127,7 +1185,7 @@ try:
         _scan_perf_line(line)
     code = p.wait()
     if phase_b_timed_out:
-        emit(f'PHASE_B_WATCHDOG_TIMEOUT: killed hung NPU kernel after {phase_b_timeout_sec}s to release Die 0')
+        emit(f'PHASE_B_WATCHDOG_TIMEOUT: killed hung NPU kernel after {phase_b_timeout_sec}s to release Die {die_idx}')
         emit('VALIDATION_FAILED')
         code = 124
 finally:
@@ -1246,7 +1304,7 @@ if cold3 or cold3_per_case:
         'per_case': cold3_per_case,
     }
     emit('COLD3_STATS ' + json.dumps(cold3_stats_payload, sort_keys=True))
-emit(f'[PHASE-C] Lock-free verify + profiler parse finished in {phase_c_sec:.2f}s (Phase-B Die-0 hold was {phase_b_sec:.2f}s)')
+emit(f'[PHASE-C] Lock-free verify + profiler parse finished in {phase_c_sec:.2f}s (Phase-B Die-{die_idx} hold was {phase_b_sec:.2f}s)')
 log_f.close()
 
 arena_inproc = 0
@@ -1387,6 +1445,7 @@ REMOTE_TEMPLATE = r"""
 import glob, json, os, pathlib, shlex, shutil, subprocess, sys, tempfile, time, fcntl
 
 cfg = json.load(sys.stdin)
+print('OPSB_REMOTE_STARTED', flush=True)
 title, sha = cfg['title'], cfg['sha']
 exec(cfg.pop('lanes_source'))
 cfg['run_id'] = f"{os.getpid()}-{time.time_ns()}"
@@ -1747,36 +1806,125 @@ def _remote_root_for(workspace: Path, manifest: dict) -> str:
     return str(root).rstrip("/") + f"/{name}"
 
 
+_RUNTIME_SYNC_FILES = (
+    "arena_cache.py",
+    "arena_accel.py",
+    "sitecustomize.py",
+    "fast_profiler.py",
+)
+
+
+def _load_runtime_bundle() -> tuple[str, dict[str, str]]:
+    """Read self-healing remote runtime helpers (`~/.opsb/runtime/*`) and compute their content digest."""
+    rt_dir = Path(__file__).parent / "npu_runtime"
+    files: dict[str, str] = {}
+    h = hashlib.sha256()
+    for name in _RUNTIME_SYNC_FILES:
+        fp = rt_dir / name
+        if fp.is_file():
+            text = fp.read_text(encoding="utf-8")
+            files[name] = text
+            h.update(name.encode("utf-8"))
+            h.update(b"\0")
+            h.update(text.encode("utf-8"))
+            if name == "fast_profiler.py":
+                files["fast_msprof.py"] = text
+    return (h.hexdigest()[:16] if files else ""), files
+
+
 def _ssh_command(host: str, script: str) -> list[str]:
-    options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
+    options = [
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "TCPKeepAlive=yes",
+        "-o", "ConnectionAttempts=2",
+    ]
     if os.environ.get("OPSB_SSH_MULTIPLEX") != "0":
         options.extend(["-o", "ControlMaster=auto", "-o", "ControlPersist=120", "-o", "ControlPath=/tmp/opsb-ssh-%C"])
     return ["ssh", *options, "--", host, "python3 -c " + shlex.quote(script)]
 
 
-def _stream_remote(script: str, cfg: dict, destination: Path, log_basename: str, stream_stdout: bool) -> tuple[int, dict]:
-    """Run the remote helper over ssh, teeing its log and capturing OPSB_PHASE_METRICS."""
-    remote_metrics: dict = {}
-    with (destination / (log_basename + ".log")).open("w", encoding="utf-8") as log:
-        proc = subprocess.Popen(
-            _ssh_command(cfg["npu_host"], script),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+def _evict_ssh_control_master(host: str) -> None:
+    """Close a potentially poisoned OpenSSH ControlMaster socket so the next connection starts clean."""
+    if os.environ.get("OPSB_SSH_MULTIPLEX") == "0":
+        return
+    try:
+        subprocess.run(
+            ["ssh", "-O", "exit", "-o", "ControlPath=/tmp/opsb-ssh-%C", "-o", "BatchMode=yes", "--", host],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
         )
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(json.dumps(cfg))
-        proc.stdin.close()
-        for line in proc.stdout:
-            if line.startswith("OPSB_PHASE_METRICS "):
+    except Exception:
+        pass
+
+
+def _stream_remote(
+    script: str,
+    cfg: dict,
+    destination: Path,
+    log_basename: str,
+    stream_stdout: bool,
+    *,
+    host: str | None = None,
+) -> tuple[int, dict]:
+    """Run the remote helper over ssh, teeing its log, capturing OPSB_PHASE_METRICS, and retrying pre-start SSH 255."""
+    target_host = host or str(cfg.get("npu_host") or "npu")
+    payload_str = json.dumps(cfg)
+    max_attempts = max(1, int(os.environ.get("OPSB_SSH_RETRY_ATTEMPTS", "3") or "3"))
+    retry_delays = (2.0, 5.0, 8.0)
+
+    for attempt in range(max_attempts):
+        remote_metrics: dict = {}
+        remote_started = False
+        log_path = destination / (log_basename + ".log")
+        with log_path.open("w", encoding="utf-8") as log:
+            proc = subprocess.Popen(
+                _ssh_command(target_host, script),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(payload_str)
+                proc.stdin.close()
+            except BrokenPipeError:
                 try:
-                    remote_metrics = json.loads(line[len("OPSB_PHASE_METRICS "):].strip())
+                    proc.stdin.close()
                 except Exception:
                     pass
+            for line in proc.stdout:
+                if line.strip() == "OPSB_REMOTE_STARTED":
+                    remote_started = True
+                    continue
+                if line.startswith("OPSB_PHASE_METRICS "):
+                    try:
+                        remote_metrics = json.loads(line[len("OPSB_PHASE_METRICS "):].strip())
+                    except Exception:
+                        pass
+                    continue
+                log.write(line)
+                log.flush()
+                if stream_stdout:
+                    print(line, end="", flush=True)
+            code = proc.wait()
+
+        if code == 255:
+            _evict_ssh_control_master(target_host)
+            if (not remote_started) and (attempt + 1 < max_attempts):
+                delay = retry_delays[min(attempt, len(retry_delays) - 1)]
+                if stream_stdout:
+                    print(
+                        f"[NET] SSH connect to {target_host} failed before remote start (rc=255); "
+                        f"flushed ControlMaster and retrying ({attempt + 2}/{max_attempts}) in {delay:.0f}s...",
+                        flush=True,
+                    )
+                time.sleep(delay)
                 continue
-            log.write(line)
-            log.flush()
-            if stream_stdout:
-                print(line, end="", flush=True)
-        return proc.wait(), remote_metrics
+        return code, remote_metrics
+    return 255, {}
 
 def run_3phase_validation(
     title: str,
@@ -1868,9 +2016,12 @@ def run_3phase_validation(
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )
     fields = dict(line.split("=", 1) for line in credential.splitlines() if "=" in line)
+    rt_hash, rt_files = _load_runtime_bundle()
     cfg = dict(
         title=problem["title"],
         lanes_source=(Path(__file__).parent / "npu_runtime/lanes.py").read_text(),
+        runtime_hash=rt_hash,
+        runtime_files=rt_files,
         url=url,
         sha=sha,
         username=fields["username"],
@@ -1955,31 +2106,10 @@ def run_3phase_validation(
         (destination / res_basename).write_text(json.dumps(result, indent=2) + "\n")
         return result
 
-    remote_metrics: dict = {}
-    with (destination / (log_basename + ".log")).open("w", encoding="utf-8") as log:
-        proc = subprocess.Popen(
-            _ssh_command(npu_host, REMOTE_3PHASE),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(json.dumps(cfg))
-        proc.stdin.close()
-        cfg.clear()
-        for line in proc.stdout:
-            if line.startswith("OPSB_PHASE_METRICS "):
-                try:
-                    remote_metrics = json.loads(line[len("OPSB_PHASE_METRICS "):].strip())
-                except Exception:
-                    pass
-                continue
-            log.write(line)
-            log.flush()
-            if stream_stdout:
-                print(line, end="", flush=True)
-        code = proc.wait()
+    code, remote_metrics = _stream_remote(
+        REMOTE_3PHASE, cfg, destination, log_basename, stream_stdout, host=npu_host
+    )
+    cfg.clear()
 
     finished_at = datetime.datetime.now(datetime.timezone.utc)
     result = dict(

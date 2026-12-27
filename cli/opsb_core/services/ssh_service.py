@@ -395,10 +395,17 @@ def upsert_ssh_config_block(entry: dict[str, Any]) -> None:
     if entry.get("identities_only"):
         lines.append("    IdentitiesOnly yes")
     if entry.get("strict_host_key_checking"):
-        lines.append(f"    StrictHostKeyChecking {entry['strict_host_key_checking']}")
+        sk = str(entry["strict_host_key_checking"]).strip()
+        lines.append(f"    StrictHostKeyChecking {sk}")
+        if sk.lower() == "no":
+            # Cloud dev containers (ModelArts / Huawei Cloud) rotate SSH host keys on stop/start;
+            # keep them out of ~/.ssh/known_hosts so restarts never fail or spam MITM warnings.
+            lines.append("    UserKnownHostsFile /dev/null")
+            lines.append("    LogLevel ERROR")
     if entry.get("server_alive_interval"):
         lines.append(f"    ServerAliveInterval {int(entry['server_alive_interval'])}")
         lines.append("    ServerAliveCountMax 3")
+        lines.append("    TCPKeepAlive yes")
     lines.append(end_tag)
     block = "\n".join(lines) + "\n"
 
@@ -412,13 +419,40 @@ def upsert_ssh_config_block(entry: dict[str, Any]) -> None:
     os.chmod(ssh_cfg, 0o600)
 
 
+def list_managed_ssh_aliases() -> set[str]:
+    """Return SSH host aliases defined via Parhelion-managed `# BEGIN OPSB HOST ...` blocks."""
+    ssh_cfg = Path.home() / ".ssh" / "config"
+    if not ssh_cfg.is_file():
+        return set()
+    text = ssh_cfg.read_text(encoding="utf-8", errors="replace")
+    return {m.group(1).strip() for m in re.finditer(r"^# BEGIN OPSB HOST (\S+)\s*$", text, re.MULTILINE)}
+
+
+def remove_ssh_config_block(alias: str) -> bool:
+    """Remove a Parhelion-managed `# BEGIN OPSB HOST <alias>` block from `~/.ssh/config`."""
+    ssh_cfg = Path.home() / ".ssh" / "config"
+    if not ssh_cfg.is_file():
+        return False
+    existing = ssh_cfg.read_text(encoding="utf-8", errors="replace")
+    begin_tag = f"# BEGIN OPSB HOST {alias}"
+    end_tag = f"# END OPSB HOST {alias}"
+    pattern = re.compile(rf"\n?^{re.escape(begin_tag)}$.*?^{re.escape(end_tag)}$\n?", re.MULTILINE | re.DOTALL)
+    updated, count = pattern.subn("\n", existing)
+    if count <= 0:
+        return False
+    updated = re.sub(r"\n{3,}", "\n\n", updated).rstrip() + ("\n" if updated.strip() else "")
+    ssh_cfg.write_text(updated, encoding="utf-8")
+    os.chmod(ssh_cfg, 0o600)
+    return True
+
+
 def deploy_ssh_host(alias: str) -> dict[str, Any]:
     """One-click remote bootstrap for Huawei Cloud / external Ascend servers.
 
     Tests SSH, installs telemetry probes (`~/.opsb/npu*_probe.py`), syncs `runtime/npu_runtime/*.py`
     (arena accelerator + deferred profiler), prepares `~/work`, and audits CANN + cgroup quotas.
     """
-    from .npu_service import SSH_CONTROL_OPTS, deploy_probe, test_ssh_connectivity
+    from .npu_service import SSH_CONTROL_OPTS, deploy_probe, runtime_bundle_files, test_ssh_connectivity
 
     ssh_test = test_ssh_connectivity(alias)
     if not ssh_test.get("ok"):
@@ -433,6 +467,7 @@ def deploy_ssh_host(alias: str) -> dict[str, Any]:
     probe_snap = probe_res.get("probe") if isinstance(probe_res.get("probe"), dict) else {}
     primary_npu = probe_snap.get("primary_npu") if isinstance(probe_snap.get("primary_npu"), dict) else {}
 
+    rt_hash, _ = runtime_bundle_files()
     rt_dir = SUPERVISOR_ROOT / "runtime" / "npu_runtime"
     files_payload: dict[str, str] = {}
     if rt_dir.is_dir():
@@ -454,6 +489,8 @@ for name, b64 in (payload.get('files') or {}).items():
     dst.write_bytes(base64.b64decode(b64))
     os.chmod(dst, 0o755 if name.startswith('fast_') else 0o644)
     written += 1
+if payload.get('runtime_hash'):
+    (rt / '.version').write_text(str(payload['runtime_hash']) + '\\n', encoding='utf-8')
 
 work_root = home / 'work'
 work_root.mkdir(parents=True, exist_ok=True)
@@ -518,7 +555,7 @@ print(json.dumps({
     try:
         proc = subprocess.run(
             ["ssh", *SSH_CONTROL_OPTS, alias, "python3 -c " + shlex.quote(remote_bootstrap)],
-            input=json.dumps({"files": files_payload}),
+            input=json.dumps({"files": files_payload, "runtime_hash": rt_hash}),
             capture_output=True,
             text=True,
             timeout=20.0,

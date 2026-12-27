@@ -105,15 +105,17 @@ def _config_document() -> dict[str, Any]:
 
 
 _CACHE: dict[str, Any] = {"stamp": None, "value": None}
+_ENV_KEYS: tuple[str, ...] = tuple("OPSB_DEVICE_" + k.upper() for k in sorted(DEFAULTS))
 
 
 def _config_stamp(path: Path) -> tuple:
     try:
-        st = path.stat()
+        st = os.stat(path)
         file_part: tuple = (st.st_mtime_ns, st.st_size)
     except OSError:
         file_part = (0, 0)
-    env_part = tuple(os.environ.get("OPSB_DEVICE_" + k.upper(), "") for k in sorted(DEFAULTS))
+    env = os.environ
+    env_part = tuple((k, env[k]) for k in _ENV_KEYS if k in env)
     return (file_part, env_part)
 
 

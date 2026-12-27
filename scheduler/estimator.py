@@ -228,8 +228,18 @@ def _parse_iso(ts: str | None) -> datetime.datetime | None:
         return None
 
 
+_HEX40_RE = re.compile(r"[0-9a-f]{40}")
+
+
 def resolve_sha(workspace: pathlib.Path, title: str, sha_prefix: str | None) -> str:
     """Normalize a short or symbolic SHA to its canonical 40-char commit hash."""
+    if sha_prefix:
+        cand = sha_prefix.strip().lower()
+        if len(cand) == 40 and _HEX40_RE.fullmatch(cand):
+            return cand
+    else:
+        cand = ""
+
     repo = workspace / next((r["path"] for r in load_problem_manifest(workspace) if r["title"]==title),
                             f"{_dev('work_prefix')}/{title}")
     if not sha_prefix:
@@ -242,10 +252,6 @@ def resolve_sha(workspace: pathlib.Path, title: str, sha_prefix: str | None) -> 
             if res.returncode == 0 and res.stdout.strip():
                 return res.stdout.strip().lower()
         return ""
-
-    cand = sha_prefix.strip().lower()
-    if re.fullmatch(r"[0-9a-f]{40}", cand):
-        return cand
 
     # 1. Check results/<Title>/<40-hex> directories first (fast, zero subprocess)
     res_dir = workspace / "results" / title
@@ -301,8 +307,33 @@ _EXEC_ROW_RE = re.compile(
 _RUNTIME_SOC_RE = re.compile(r"^RUNTIME_SOC=(\S+)")
 
 
-from . import paired_timing, pairing, plausibility, predict_interval, ranking, receipt_predict, receipts, timing
+from . import judge_cases, paired_timing, pairing, plausibility, predict_interval, ranking, receipt_predict, receipts, timing
 from .parhelion_paths import atomic_write_json, get_parhelion_home, load_problem_manifest, read_json_safe
+
+_LOG_1P5 = math.log(1.5)
+DECAY_ANCHORS_FILE = ("scoring-evidence", "board-decay-anchors.json")
+
+
+def _tbest_shifted_score(
+    raw_score: float,
+    draw_tbest: list[float] | None,
+    current_tbest: list[float] | None,
+) -> float | None:
+    """Shift a historical score to contemporary ``tbest`` under ``100 / (1 + ln(t/b)/ln(1.5))``."""
+    if raw_score <= 0.0 or not draw_tbest or not current_tbest:
+        return None
+    n = min(len(draw_tbest), len(current_tbest))
+    shifts = [
+        math.log(float(o) / float(c)) / _LOG_1P5
+        for o, c in zip(draw_tbest[:n], current_tbest[:n])
+        if isinstance(o, (int, float)) and isinstance(c, (int, float)) and o > 0.0 and c > 0.0
+    ]
+    if not shifts:
+        return None
+    delta = max(0.0, sum(shifts) / len(shifts))
+    if delta <= 1e-9:
+        return raw_score
+    return 100.0 / ((100.0 / raw_score) + delta)
 
 _FP_CACHE: dict[str, str | None] = {}
 _FP_CACHE_LOADED: bool = False
@@ -749,6 +780,8 @@ class ScoreEstimator:
         self.frontier = self._load_frontier()
         self.outcomes = self._load_outcomes()
         self.snapshot = self._load_snapshot()
+        self._ledger_cache: dict[tuple[Any, ...], ProblemLedger] = {}
+        self._discount_ctx_cache: dict[tuple[str, int], dict[str, Any]] = {}
 
     def get_calibrator(self) -> Any:
         if self._calibrator is None:
@@ -826,8 +859,8 @@ class ScoreEstimator:
                 data = json.loads(live_bt.read_text()).get("problems", {})
                 for title, pdata in data.items():
                     vals = pdata.get("tbest") or []
-                    if len(vals) == 5 and all(float(x) > 0 for x in vals):
-                        tbest[title] = [float(x) for x in vals]
+                    if len(vals) >= 5 and all(isinstance(x, (int, float)) and float(x) > 0 for x in vals[:5]):
+                        tbest[title] = [float(x) for x in vals[:5]]
             except Exception:
                 pass
         return tbest
@@ -1002,19 +1035,220 @@ class ScoreEstimator:
         cand_ts: datetime.datetime | None,
         gamma_p: float,
         anchor_ts: datetime.datetime | None,
+        *,
+        draw_tbest: list[float] | None = None,
+        current_tbest: list[float] | None = None,
+        observed_fraction: float = 0.0,
+        full_rescore_ratio: float | None = None,
+        observed_anchors: list[tuple[datetime.datetime, datetime.datetime, float]] | None = None,
+        ref_now: datetime.datetime | None = None,
     ) -> float:
         """Convert historical score `S(SHA, t_cand)` to contemporary equivalent at `t_now`.
 
-        Applies observed post-active decay `gamma_p = clamp(S_live / S_judged_active, 0.5, 1.0)`
-        plus residual drift `-0.015 pts/hr` strictly over any pre-active gap `max(0, t_anchor - t_cand)`.
+        Combines three ordered evidence tiers without double-counting or inflating above `raw_score`:
+        1. Full-case exact rescore ratio (when full `time_by_case` and contemporary `tbest` exist).
+        2. Active-board observed decay `gamma_p` + residual drift `-0.015 pts/hr` over pre-active gap.
+        3. Cross-era `tbest` shift (`_tbest_shifted_score`) + residual drift on the unobserved case
+           fraction, plus persisted empirical board-decay anchors observed before a newer submission
+           reset `gamma_p` to 1.0.
         """
         if raw_score <= 0.0:
             return 0.0
+        if full_rescore_ratio is not None and math.isfinite(full_rescore_ratio) and full_rescore_ratio > 0.0:
+            return round(max(0.0, raw_score * min(1.0, float(full_rescore_ratio))), 4)
+
         gap_hrs = 0.0
         if anchor_ts is not None and cand_ts is not None:
             gap_hrs = max(0.0, (anchor_ts - cand_ts).total_seconds() / 3600.0)
-        contemp = raw_score * gamma_p - RESIDUAL_PRE_ACTIVE_DRIFT_HR * gap_hrs
+        contemp = max(0.0, raw_score * gamma_p - RESIDUAL_PRE_ACTIVE_DRIFT_HR * gap_hrs)
+
+        shifted = _tbest_shifted_score(raw_score, draw_tbest, current_tbest)
+        if shifted is not None:
+            unobs = max(0.0, min(1.0, 1.0 - float(observed_fraction)))
+            tbest_bound = max(0.0, shifted - unobs * RESIDUAL_PRE_ACTIVE_DRIFT_HR * gap_hrs)
+            contemp = min(contemp, tbest_bound)
+
+        if observed_anchors and cand_ts is not None:
+            eval_now = ref_now or anchor_ts
+            for a_judged_ts, a_obs_ts, a_gamma in observed_anchors:
+                if not (0.5 <= a_gamma < 1.0) or cand_ts >= a_obs_ts:
+                    continue
+                if eval_now is not None and a_obs_ts > eval_now:
+                    continue
+                span_sec = max(0.0, (a_obs_ts - a_judged_ts).total_seconds())
+                after_anchor_sec = (cand_ts - a_judged_ts).total_seconds()
+                if after_anchor_sec > min(24.0 * 3600.0, 0.25 * span_sec):
+                    continue
+                pre_gap = max(0.0, (a_judged_ts - cand_ts).total_seconds() / 3600.0)
+                post_obs = max(0.0, (eval_now - a_obs_ts).total_seconds() / 3600.0) if eval_now is not None else 0.0
+                anchor_bound = max(0.0, raw_score * a_gamma - RESIDUAL_PRE_ACTIVE_DRIFT_HR * (pre_gap + post_obs))
+                contemp = min(contemp, anchor_bound)
+
         return round(max(0.0, contemp), 4)
+
+    def _load_decay_anchors(
+        self,
+        title: str,
+        ref_now: datetime.datetime | None,
+    ) -> list[tuple[datetime.datetime, datetime.datetime, float]]:
+        path = self.workspace / "results" / DECAY_ANCHORS_FILE[0] / DECAY_ANCHORS_FILE[1]
+        doc, ok = read_json_safe(path)
+        if not ok or not isinstance(doc, dict):
+            return []
+        raw_items = (doc.get("problems") or {}).get(title) or []
+        out: list[tuple[datetime.datetime, datetime.datetime, float]] = []
+        for item in raw_items if isinstance(raw_items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            j_ts = _parse_iso(item.get("judged_at"))
+            o_ts = _parse_iso(item.get("observed_at"))
+            g = item.get("gamma")
+            if j_ts is None or o_ts is None or not isinstance(g, (int, float)) or isinstance(g, bool):
+                continue
+            gf = float(g)
+            if not (0.5 <= gf < 1.0) or o_ts <= j_ts:
+                continue
+            if ref_now is not None and o_ts > ref_now:
+                continue
+            out.append((j_ts, o_ts, gf))
+        return out
+
+    def _discount_context(
+        self,
+        title: str,
+        rows: list[dict[str, Any]],
+        as_of: datetime.datetime | None = None,
+    ) -> dict[str, Any]:
+        """Collect causality-safe contemporary ``tbest`` and observed decay anchors for one problem."""
+        cache_key = (title, len(rows)) if as_of is None else None
+        if cache_key is not None and cache_key in self._discount_ctx_cache:
+            return self._discount_ctx_cache[cache_key]
+        ref_now = as_of or datetime.datetime.now(datetime.timezone.utc)
+        case_tbest_ref, _, _ = judge_cases.tbest_now(self.workspace, title, as_of=as_of, rows=rows)
+        timed_case_keys = [k for k, v in case_tbest_ref.items() if isinstance(v, (int, float)) and v > 0]
+        live_entry, live_fetched = judge_cases.live_board(self.workspace, title)
+        live_ts = _parse_iso(live_fetched)
+        total_cases = live_entry.get("total_testcase_count")
+        if not isinstance(total_cases, int) or total_cases <= 0:
+            total_cases = len(timed_case_keys) if len(timed_case_keys) >= 10 else 50
+
+        pub_timeline: list[tuple[datetime.datetime, list[float]]] = []
+        for r in rows:
+            _, pb = receipts.public_times(r)
+            if pb and all(v > 0 for v in pb):
+                ts = _parse_iso(r.get("tbest_observed_at") or r.get("submitted_at") or r.get("finished_at"))
+                if ts is not None:
+                    pub_timeline.append((ts, pb))
+        pub_timeline.sort(key=lambda pair: pair[0])
+
+        pub_ref: list[float] | None = None
+        pub_ref_ts: datetime.datetime | None = None
+        if pub_timeline:
+            pub_ref_ts, pub_ref = pub_timeline[-1]
+        live_tb = [float(x) for x in (live_entry.get("tbest") or []) if isinstance(x, (int, float)) and float(x) > 0]
+        if live_tb and (as_of is None or (live_ts is not None and live_ts < as_of)):
+            if pub_ref is None or (live_ts is not None and (pub_ref_ts is None or live_ts >= pub_ref_ts)):
+                pub_ref = live_tb[:5] if len(live_tb) >= 5 else live_tb
+                pub_ref_ts = live_ts
+
+        ctx = {
+            "ref_now": ref_now,
+            "case_tbest_ref": case_tbest_ref,
+            "timed_case_count": len(timed_case_keys),
+            "total_cases": max(1, int(total_cases)),
+            "pub_ref": pub_ref,
+            "pub_timeline": pub_timeline,
+            "observed_anchors": self._load_decay_anchors(title, ref_now if as_of is not None else None),
+        }
+        if cache_key is not None:
+            self._discount_ctx_cache[cache_key] = ctx
+        return ctx
+
+    def discount_receipt(
+        self,
+        title: str,
+        row: dict[str, Any],
+        gamma_p: float,
+        anchor_ts: datetime.datetime | None,
+        *,
+        as_of: datetime.datetime | None = None,
+        ctx: dict[str, Any] | None = None,
+    ) -> float:
+        """Discount one historical Pass receipt to contemporary score using all available evidence."""
+        raw_score = receipts.official_score(row) or 0.0
+        if raw_score <= 0.0:
+            return 0.0
+        cand_ts = _parse_iso(row.get("submitted_at") or row.get("finished_at") or row.get("queued_at"))
+        if ctx is None:
+            ctx = self._discount_context(title, self._filtered_outcomes(title, as_of=as_of), as_of=as_of)
+
+        case_tbest_ref: dict[str, float | None] = ctx["case_tbest_ref"]
+        total_cases: int = ctx["total_cases"]
+        full_rescore_ratio: float | None = None
+        draw_tbest: list[float] | None = None
+        current_tbest: list[float] | None = None
+        observed_fraction = 0.0
+
+        draw_times = receipts.case_times(row)
+        draw_case_tb = receipts.case_tbest(row)
+        shared_timed = [
+            k for k, t_v in draw_times.items()
+            if isinstance(t_v, (int, float)) and t_v > 0
+            and isinstance(case_tbest_ref.get(k), (int, float)) and (case_tbest_ref.get(k) or 0) > 0
+        ]
+        # Tier 1: full-case exact rescore when per-case times cover the full timed roster
+        if shared_timed and len(shared_timed) >= max(10, int(0.8 * total_cases)):
+            now_sub = {k: case_tbest_ref[k] for k in shared_timed}
+            times_sub = {k: draw_times[k] for k in shared_timed}
+            s_now = receipts.judge_score(times_sub, now_sub)
+            then_sub = {k: draw_case_tb[k] for k in shared_timed if isinstance(draw_case_tb.get(k), (int, float)) and (draw_case_tb.get(k) or 0) > 0}
+            s_then = receipts.judge_score(times_sub, then_sub) if len(then_sub) == len(shared_timed) else None
+            if s_now and s_now > 0:
+                if s_then and s_then > 0:
+                    full_rescore_ratio = min(1.0, s_now / s_then)
+                else:
+                    full_rescore_ratio = min(1.0, s_now / raw_score)
+
+        # Tier 2: cross-era tbest shift on shared case_tbest keys or public_tbest_us
+        if full_rescore_ratio is None:
+            shared_tb = [
+                k for k, b_v in draw_case_tb.items()
+                if isinstance(b_v, (int, float)) and b_v > 0
+                and isinstance(case_tbest_ref.get(k), (int, float)) and (case_tbest_ref.get(k) or 0) > 0
+            ]
+            if shared_tb:
+                draw_tbest = [float(draw_case_tb[k]) for k in shared_tb]  # type: ignore[arg-type]
+                current_tbest = [float(case_tbest_ref[k]) for k in shared_tb]  # type: ignore[arg-type]
+                observed_fraction = min(1.0, len(shared_tb) / max(1, total_cases))
+            else:
+                _, pb = receipts.public_times(row)
+                pub_ref = ctx["pub_ref"]
+                if not pb and cand_ts is not None and ctx["pub_timeline"]:
+                    # tbest(t) is monotonically non-increasing: an era-mate receipt within +48h
+                    # provides a conservative lower bound on the tightening since `cand_ts`.
+                    ref_now = ctx["ref_now"]
+                    for m_ts, m_pb in ctx["pub_timeline"]:
+                        dt_after = (m_ts - cand_ts).total_seconds()
+                        if 0.0 <= dt_after <= 48.0 * 3600.0 and (ref_now - m_ts).total_seconds() >= 24.0 * 3600.0:
+                            pb = m_pb
+                            break
+                if pb and pub_ref and len(pb) == len(pub_ref):
+                    draw_tbest = pb
+                    current_tbest = pub_ref
+                    observed_fraction = min(1.0, len(pb) / max(1, total_cases))
+
+        return self.discount_draw_to_contemporary(
+            raw_score,
+            cand_ts,
+            gamma_p,
+            anchor_ts,
+            draw_tbest=draw_tbest,
+            current_tbest=current_tbest,
+            observed_fraction=observed_fraction,
+            full_rescore_ratio=full_rescore_ratio,
+            observed_anchors=ctx["observed_anchors"],
+            ref_now=ctx["ref_now"],
+        )
 
     def discount_historical_score(
         self,
@@ -1041,6 +1275,20 @@ class ScoreEstimator:
         override_board_score: float | None = None,
         override_board_status: str | None = None,
     ) -> ProblemLedger:
+        cache_key: tuple[Any, ...] | None = None
+        if as_of is None and override_board_score is None and override_board_status is None:
+            snap_row = self.snapshot.get(title) or {}
+            cache_key = (
+                title,
+                len(self.outcomes),
+                snap_row.get("score"),
+                snap_row.get("status"),
+                snap_row.get("submission_id"),
+                snap_row.get("listed"),
+            )
+            cached = self._ledger_cache.get(cache_key)
+            if cached is not None:
+                return cached
         meta = self.problems_meta.get(title) or {}
         diff = int(meta.get("difficulty", PROBLEM_DIFFICULTY.get(title, 2)))
         board_mode = str(meta.get("board_mode") or meta.get("ranking_submission_mode") or "best").strip().lower()
@@ -1048,8 +1296,8 @@ class ScoreEstimator:
         rows = self._filtered_outcomes(title, as_of=as_of)
         ref_now = as_of or datetime.datetime.now(datetime.timezone.utc)
 
-        # Collect historical passing (ts, score) draws grouped by canonical SHA
-        draws_by_sha: dict[str, list[tuple[datetime.datetime | None, float]]] = {}
+        # Collect historical passing (ts, score, row) draws grouped by canonical SHA
+        draws_by_sha: dict[str, list[tuple[datetime.datetime | None, float, dict[str, Any]]]] = {}
         replayed_score: float = 0.0
         replayed_status: str = "no-submission"
         replayed_best = None
@@ -1062,7 +1310,7 @@ class ScoreEstimator:
             sc = receipts.official_score(r) or 0.0
             ts = _parse_iso(r.get("submitted_at") or r.get("finished_at") or r.get("queued_at"))
             if st == "Pass" and sc > 0 and csha:
-                draws_by_sha.setdefault(csha, []).append((ts, sc))
+                draws_by_sha.setdefault(csha, []).append((ts, sc, r))
             if st == "Pass" and receipts.beat_board(r) is False:
                 continue  # judged below the board: the replayed board keeps its entry
             if board_mode == "best":
@@ -1114,15 +1362,16 @@ class ScoreEstimator:
         best_contemp_peak: float = -1.0
         contemp_draws_map: dict[str, list[float]] = {}
 
+        disc_ctx = self._discount_context(title, rows, as_of=as_of) if draws_by_sha else None
         if draws_by_sha:
             for sha_k, sha_draws in draws_by_sha.items():
-                raw_mx = max(s for _, s in sha_draws)
+                raw_mx = max(s for _, s, _ in sha_draws)
                 if raw_mx > raw_best_peak:
                     raw_best_peak = raw_mx
 
                 discounted = [
-                    self.discount_draw_to_contemporary(s, t_k, gamma_p, anchor_ts)
-                    for t_k, s in sha_draws
+                    self.discount_receipt(title, r_k, gamma_p, anchor_ts, as_of=as_of, ctx=disc_ctx)
+                    for _, _, r_k in sha_draws
                 ]
                 contemp_draws_map[sha_k] = discounted
                 sha_peak_c = max(discounted)
@@ -1194,7 +1443,7 @@ class ScoreEstimator:
         recoverable_headroom = round(max(0.0, effective_ceiling - current_score), 2)
         theoretical_headroom = round(max(0.0, 100.0 - current_score), 2)
 
-        return ProblemLedger(
+        ledger = ProblemLedger(
             title=title,
             difficulty=diff,
             board_status=board_status,
@@ -1221,6 +1470,9 @@ class ScoreEstimator:
             true_restore_gain=true_restore_gain,
             restore_gap=true_restore_gain,
         )
+        if cache_key is not None:
+            self._ledger_cache[cache_key] = ledger
+        return ledger
 
     def _case_bench_groups(self, title: str, sha: str | None,
                            as_of: datetime.datetime | None = None) -> dict[str, list[dict[str, Any]]]:
@@ -1651,13 +1903,13 @@ class ScoreEstimator:
         jitter = float(jitter_info["sigma"])
 
         rows = self._filtered_outcomes(title, as_of=as_of)
-        prior_same_sha_scores: list[tuple[datetime.datetime | None, float]] = []
+        prior_same_sha_scores: list[tuple[datetime.datetime | None, float, dict[str, Any]]] = []
         for r in rows:
             judged = receipts.official_score(r)  # judged below the board: still a draw
             if r.get("status") == "Pass" and isinstance(judged, (int, float)) and judged > 0:
                 if (r.get("canonical_sha") or r.get("sha")) == canonical_sha:
                     ts = _parse_iso(r.get("submitted_at") or r.get("finished_at"))
-                    prior_same_sha_scores.append((ts, float(judged)))
+                    prior_same_sha_scores.append((ts, float(judged), r))
 
         cand_perf = self._load_perf_for_sha(title, canonical_sha)
         raw_base_sha = ledger.active_board_sha or ledger.historical_best_sha
@@ -1785,16 +2037,17 @@ class ScoreEstimator:
         # 2b. Historical same-SHA restore (Decay-discounted contemporary equivalent)
         elif prior_same_sha_scores:
             m = len(prior_same_sha_scores)
+            disc_ctx = self._discount_context(title, rows, as_of=as_of)
             contemp_draws = [
-                self.discount_draw_to_contemporary(s, t_k, ledger.decay_factor_gamma, anchor_ts)
-                for t_k, s in prior_same_sha_scores
+                self.discount_receipt(title, r_k, ledger.decay_factor_gamma, anchor_ts, as_of=as_of, ctx=disc_ctx)
+                for _, _, r_k in prior_same_sha_scores
             ]
             # In live mode use median (robust to single -2sigma outlier); in 2-draw replay median == mean
             estimated_score = round(float(statistics.median(contemp_draws)), 2)
             effective_speedup = round(estimated_score / anchor_score, 4) if anchor_score > 0 else 1.0
             sigma = round(jitter * math.sqrt(1.0 + 1.0 / m), 2)
             method = "historical_sha_decay_adjusted"
-            raw_str = "/".join(f"{s:.2f}" for _, s in prior_same_sha_scores)
+            raw_str = "/".join(f"{s:.2f}" for _, s, _ in prior_same_sha_scores)
             cnt_str = "/".join(f"{c:.2f}" for c in contemp_draws)
             detail = (
                 f"same-SHA {m} draw(s) raw=[{raw_str}] -> contemp=[{cnt_str}] "

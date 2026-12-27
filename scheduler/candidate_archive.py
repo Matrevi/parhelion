@@ -54,7 +54,10 @@ def admit(archive: list[dict[str, Any]], entry: dict[str, Any]) -> list[dict[str
     return sorted(kept, key=lambda c: -c["predicted"])[:K]
 
 
-def offer(ws: pathlib.Path, title: str, verdict: dict[str, Any]) -> list[dict[str, Any]]:
+_UNSET = object()
+
+
+def offer(ws: pathlib.Path, title: str, verdict: dict[str, Any], *, catalog_key: Any = _UNSET) -> list[dict[str, Any]]:
     """Offer one gate verdict; returns the (possibly unchanged) archive."""
     archive = load(ws, title)
     stages = {s.get("stage"): s for s in verdict.get("stages") or [] if isinstance(s, dict)}
@@ -63,7 +66,7 @@ def offer(ws: pathlib.Path, title: str, verdict: dict[str, Any]) -> list[dict[st
     sha = str(verdict.get("sha") or "")
     if not (stages.get("SAFETY", {}).get("passed") and isinstance(predicted, (int, float)) and len(sha) == 40):
         return archive  # failed or unmeasured runs never enter
-    key, _ = case_map.local_catalog(ws, title)
+    key = case_map.local_catalog(ws, title)[0] if catalog_key is _UNSET else catalog_key
     minima = case_map.local_minima(ws, title, sha, key, strict=True)[0]
     if not minima:
         return archive

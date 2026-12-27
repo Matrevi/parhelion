@@ -424,6 +424,78 @@ class TestDaemonStateAndHttp(unittest.TestCase):
                 mgr.stop()
         self.assertTrue(all(proc.stdout.closed and proc.stderr.closed for proc in procs))
 
+    def test_auth_scoped_invalidate_patches_immediately_and_survives_inflight_recompute(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _make_fake_workspace(Path(tmp))
+            accounts_state = [
+                [{"id": "primary", "label": "主账号", "enabled": False, "is_primary": True, "logged_in": True, "session_file": ""}],
+            ]
+            recompute_started = threading.Event()
+            release_recompute = threading.Event()
+
+            def _auth_status(*_a, **_k):
+                return {
+                    "judge": {"logged_in": True, "session_file": "", "base_url": ""},
+                    "judge_accounts": [dict(a) for a in accounts_state[0]],
+                    "gitcode": {"logged_in": False, "cli_path": ""},
+                }
+
+            def _slow_bridge(*_a, **_k):
+                recompute_started.set()
+                release_recompute.wait(timeout=3.0)
+                return None
+
+            cache = WorkspaceStateCache(ws)
+            with (
+                mock.patch("opsb_core.daemon.state_cache.invoke_bridge", return_value=None),
+                mock.patch("opsb_core.daemon.state_cache.probe_backfill_compact", return_value=None),
+                mock.patch("opsb_core.daemon.state_cache.refresh_if_stale_async", return_value={"stale": False}),
+                mock.patch("opsb_core.daemon.state_cache.get_auth_status", side_effect=_auth_status),
+                mock.patch("opsb_core.daemon.state_cache.list_judge_accounts", side_effect=lambda: [dict(a) for a in accounts_state[0]]),
+                mock.patch("opsb_core.daemon.state_cache.read_judge_status", return_value={"logged_in": True, "session_file": "", "base_url": ""}),
+                mock.patch("opsb_core.daemon.state_cache.get_skills_status", return_value={"mode": "agents-md", "available_skills": [], "allowed_targets": [], "targets": {}}),
+                mock.patch("opsb_core.services.ranking_service.team_ranking", return_value=None),
+            ):
+                cache.warm(ws)
+                _, etag0, raw0 = cache.get_snapshot(ws)
+                self.assertFalse(json.loads(raw0)["auth"]["judge_accounts"][0]["enabled"])
+
+            # Now start a slow cold recompute and toggle the account via `refresh_auth` while it is in flight.
+            with (
+                mock.patch("opsb_core.daemon.state_cache.invoke_bridge", side_effect=_slow_bridge),
+                mock.patch("opsb_core.daemon.state_cache.probe_backfill_compact", return_value=None),
+                mock.patch("opsb_core.daemon.state_cache.refresh_if_stale_async", return_value={"stale": False}),
+                mock.patch("opsb_core.daemon.state_cache.get_auth_status", side_effect=_auth_status),
+                mock.patch("opsb_core.daemon.state_cache.list_judge_accounts", side_effect=lambda: [dict(a) for a in accounts_state[0]]),
+                mock.patch("opsb_core.daemon.state_cache.read_judge_status", return_value={"logged_in": True, "session_file": "", "base_url": ""}),
+                mock.patch("opsb_core.daemon.state_cache.get_skills_status", return_value={"mode": "agents-md", "available_skills": [], "allowed_targets": [], "targets": {}}),
+                mock.patch("opsb_core.services.ranking_service.team_ranking", return_value=None),
+            ):
+                ent = cache._entry(ws)
+                ent.invalidate()
+                ent.ensure_cold_fresh(synchronous=False)
+                self.assertTrue(recompute_started.wait(timeout=2.0))
+
+                accounts_state[0][0]["enabled"] = True
+                t0 = time.monotonic()
+                etag1 = cache.refresh_auth(ws)
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                self.assertLess(elapsed_ms, 500.0)
+                self.assertNotEqual(etag1, etag0)
+
+                # Snapshot must immediately reflect enabled=True even before slow recompute completes.
+                code1, _, raw1 = cache.get_snapshot(ws, if_none_match=etag0)
+                self.assertEqual(code1, 200)
+                self.assertTrue(json.loads(raw1)["auth"]["judge_accounts"][0]["enabled"])
+
+                # When the slow pre-toggle recompute finishes, it must NOT revert enabled back to False.
+                release_recompute.set()
+                deadline = time.monotonic() + 3.0
+                while ent._recomputing and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                _, _, raw2 = cache.get_snapshot(ws)
+                self.assertTrue(json.loads(raw2)["auth"]["judge_accounts"][0]["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,6 +51,7 @@ final class ContestStore: ObservableObject {
     @Published var cannlabError: String?
     @Published var cannlabTestResult: SSHTestResult?
     var cannlabPollTimer: Timer?
+    var isCANNLabSettingsVisible = false
     var cannlabStatusGeneration = 0
     var cannlabPollsGeneration = 0
     var cannlabRefreshTick = 0
@@ -77,6 +78,13 @@ final class ContestStore: ObservableObject {
     var lastActiveByKey: [String: ActiveSubmissionItem] = [:]
     var lastColdError: String?
     var breakthroughThresholdHoldUntil: Date = .distantPast
+    var judgeAccountsMutatedAt: Date = .distantPast
+    var judgeAccountsHoldUntil: Date = .distantPast
+    var pendingJudgeAccounts: [JudgeAccountSlot]?
+    var pendingJudgeEnabledById: [String: Bool] = [:]
+    var captainMutatedAt: Date = .distantPast
+    var captainHoldUntil: Date = .distantPast
+    var pendingCaptainAccountId: String?
 
     let hotStore: HotTelemetryStore
     let repository = OpsRepository()

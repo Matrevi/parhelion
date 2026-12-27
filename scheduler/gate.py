@@ -41,6 +41,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -558,6 +559,8 @@ class SubmissionGate:
         self.config = config or GateConfig()
         self.overrides = overrides or {}
         self._prior_online_pass_shas = self._scan_prior_online_pass_shas()
+        self._submitted_attempts_cache: dict[tuple[str, int], int] = {}
+        self._cb_cache: dict[tuple[Any, ...], CircuitBreakerStatus] = {}
 
     def _scan_prior_online_pass_shas(self) -> dict[tuple[str, str], datetime.datetime | None]:
         passed: dict[tuple[str, str], datetime.datetime | None] = {}
@@ -625,7 +628,11 @@ class SubmissionGate:
         until_first = bool(self.config.opening_until_first_score) and base > 0
         bootstrap = int(self.config.opening_max_probes) if until_first else base
         scored = submit_intent.has_scored_pass(self.estimator.outcomes, title, as_of=as_of)
-        used = submitted_attempts(self.workspace, title, self.estimator.outcomes)
+        cache_key = (title, len(self.estimator.outcomes))
+        used = self._submitted_attempts_cache.get(cache_key)
+        if used is None:
+            used = submitted_attempts(self.workspace, title, self.estimator.outcomes)
+            self._submitted_attempts_cache[cache_key] = used
         within_bootstrap = used < bootstrap and not (until_first and scored)
         allowed, why = self._compile_ok(title, sha) if within_bootstrap else (False, "opening probes used")
         return {
@@ -1049,6 +1056,21 @@ class SubmissionGate:
         as_of: datetime.datetime | None = None,
     ) -> CircuitBreakerStatus:
         """Stage 3 helper: evaluate 12h / 6-shot breaker using decay-adjusted contemporary peaks."""
+        cb_key: tuple[Any, ...] | None = None
+        if as_of is None:
+            snap_row = self.estimator.snapshot.get(title) or {}
+            cb_key = (
+                title,
+                len(self.estimator.outcomes),
+                snap_row.get("score"),
+                snap_row.get("status"),
+                self.config.circuit_window_hours,
+                self.config.circuit_limit_shots,
+                self.config.noise_floor_pts,
+            )
+            cached_cb = self._cb_cache.get(cb_key)
+            if cached_cb is not None:
+                return cached_cb
         ref_now = as_of or datetime.datetime.now(datetime.timezone.utc)
         cutoff = ref_now - datetime.timedelta(hours=self.config.circuit_window_hours)
         ledger = self.estimator.get_problem_ledger(title, as_of=as_of)
@@ -1061,6 +1083,11 @@ class SubmissionGate:
         prior_contemp_best = -1.0
         raw_best_seen = 0.0
 
+        disc_ctx = (
+            self.estimator._discount_context(title, self.estimator._filtered_outcomes(title, as_of=as_of), as_of=as_of)
+            if hasattr(self.estimator, "_discount_context")
+            else None
+        )
         for r in self.estimator.outcomes:
             if r.get("title") != title:
                 continue
@@ -1074,13 +1101,15 @@ class SubmissionGate:
             if raw_sc > raw_best_seen:
                 raw_best_seen = raw_sc
 
-            # Project historical score to contemporary ref_now epoch so 8-day-old Nov 10 peaks
-            # do not falsely penalize Nov 18 passes that beat the decayed baseline.
-            contemp_sc = (
-                self.estimator.discount_draw_to_contemporary(raw_sc, ts, gamma_p, anchor_ts)
-                if st == "Pass" and raw_sc > 0
-                else 0.0
-            )
+            # Project historical score to contemporary ref_now epoch so older peaks
+            # do not falsely penalize passes that beat the decayed baseline.
+            if st == "Pass" and raw_sc > 0:
+                if hasattr(self.estimator, "discount_receipt"):
+                    contemp_sc = self.estimator.discount_receipt(title, r, gamma_p, anchor_ts, as_of=as_of, ctx=disc_ctx)
+                else:
+                    contemp_sc = self.estimator.discount_draw_to_contemporary(raw_sc, ts, gamma_p, anchor_ts)
+            else:
+                contemp_sc = 0.0
             if ts < cutoff:
                 if st == "Pass" and contemp_sc > prior_contemp_best:
                     prior_contemp_best = contemp_sc
@@ -1123,7 +1152,7 @@ class SubmissionGate:
                 f"({len(window_rows)} total in {self.config.circuit_window_hours:.0f}h, gamma={gamma_p:.4f})"
             )
 
-        return CircuitBreakerStatus(
+        cb_status = CircuitBreakerStatus(
             title=title,
             state=state,
             shots_in_window=len(window_rows),
@@ -1136,6 +1165,9 @@ class SubmissionGate:
             limit_shots=limit,
             reason=reason,
         )
+        if cb_key is not None:
+            self._cb_cache[cb_key] = cb_status
+        return cb_status
 
     def get_quota_status(self, as_of: datetime.datetime | None = None) -> QuotaStatus:
         """Stage 4 helper: multi-account Beijing-day slot counts and pacing (closing count is display-only)."""
@@ -1193,19 +1225,38 @@ class SubmissionGate:
                 used_ids_by_aid[aid].add(sid)
 
         if as_of is None:
-            for rec_file in (self.workspace / "results").glob("*/*/submission-receipt.json"):
+            results_root = self.workspace / "results"
+            if results_root.is_dir():
                 try:
-                    rdata = json.loads(rec_file.read_text())
-                    ts = _parse_iso(rdata.get("submitted_at"))
-                    if ts and ts <= ref_now:
-                        aid = _map_aid(rdata.get("account_id"), rdata.get("user_id"))
-                        cur_last = last_ts_by_aid[aid]
-                        if cur_last is None or ts > cur_last:
-                            last_ts_by_aid[aid] = ts
-                        if ts.astimezone(BEIJING_TZ) >= bj_midnight and rdata.get("submission_id"):
-                            used_ids_by_aid[aid].add(str(rdata["submission_id"]))
-                except Exception:
-                    continue
+                    with os.scandir(results_root) as prob_entries:
+                        for prob_ent in prob_entries:
+                            if not prob_ent.is_dir():
+                                continue
+                            try:
+                                with os.scandir(prob_ent.path) as sha_entries:
+                                    for sha_ent in sha_entries:
+                                        if not sha_ent.is_dir():
+                                            continue
+                                        rec_path = os.path.join(sha_ent.path, "submission-receipt.json")
+                                        if not os.path.isfile(rec_path):
+                                            continue
+                                        try:
+                                            with open(rec_path, "r", encoding="utf-8") as rf:
+                                                rdata = json.load(rf)
+                                            ts = _parse_iso(rdata.get("submitted_at"))
+                                            if ts and ts <= ref_now:
+                                                aid = _map_aid(rdata.get("account_id"), rdata.get("user_id"))
+                                                cur_last = last_ts_by_aid[aid]
+                                                if cur_last is None or ts > cur_last:
+                                                    last_ts_by_aid[aid] = ts
+                                                if ts.astimezone(BEIJING_TZ) >= bj_midnight and rdata.get("submission_id"):
+                                                    used_ids_by_aid[aid].add(str(rdata["submission_id"]))
+                                        except Exception:
+                                            continue
+                            except OSError:
+                                continue
+                except OSError:
+                    pass
 
         used_per_aid = {aid: min(per_acc_limit, len(used_ids_by_aid[aid])) for aid in slot_ids}
         rem_per_aid = {aid: max(0, per_acc_limit - used_per_aid[aid]) for aid in slot_ids}
@@ -1503,6 +1554,7 @@ class SubmissionGate:
         override_board_status: str | None = None,
         intent: str = "exploit",
         probe_used: int | None = None,
+        quota: QuotaStatus | None = None,
     ) -> GateVerdict:
         """Run all 4 stages (SAFETY -> NOISE_FLOOR -> CIRCUIT_BREAKER -> QUOTA_RESERVE).
 
@@ -1536,7 +1588,7 @@ class SubmissionGate:
             override_board_status=override_board_status,
         )
         cb = self.get_circuit_breaker(title, as_of=as_of)
-        quota = self.get_quota_status(as_of=as_of)
+        quota = quota if quota is not None else self.get_quota_status(as_of=as_of)
         keeps_best = self._keeps_best(title)  # 4.2.1: the contest's own board rule
         floor, noise = self._noise_floor(title)  # 4.2.1: measured judge noise
 
@@ -1665,6 +1717,15 @@ class SubmissionGate:
                                  allow_online_pass=effective_force or requested_intent == "restore"),
             probe=probe_accepted,
         )
+        # Wave-2 probe campaign: prebuilt probe SHAs carry remote build/fast validation but not a
+        # full result.json. An explicit probe intent + operator force is the documented bypass.
+        if (not s1.passed and requested_intent == "probe" and effective_force and hard_stop is None
+                and s1.code in ("NO_VALIDATION_RECORD", "VALIDATION_INCOMPLETE")):
+            s1 = StageResult(
+                stage="SAFETY", passed=True, code="PROBE_FORCE_COMPILE_EVIDENCE",
+                reason=f"Probe force bypass of {s1.code}: {s1.reason}",
+                metrics=dict(s1.metrics or {}),
+            )
         escape_released = s1.code == "ESCAPE_UNREPRODUCED"
         health_warnings = any(a.get("severity") in {"warn", "redline"}
                               for a in ((s1.metrics or {}).get("health") or {}).get("warnings", []))

@@ -17,6 +17,7 @@ from .commands.dream_cmd import register_dream_subcommands
 from .commands.npu_cmd import run_npu
 from .commands.queue_cmd import run_queue, run_submit, run_test
 from .commands.replay_cmd import register_replay_subcommands
+from .commands.ranking_cmd import run_ranking
 from .commands.status_cmd import run_history, run_status
 from .commands.tools_cmd import register_fast_tools_subcommands
 from .daemon.server import run_daemon
@@ -94,6 +95,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_st.add_argument("--lang", choices=["zh", "en"])
     s_st.add_argument("--json", action="store_true")
     s_st.set_defaults(func=run_status)
+
+    rank = sub.add_parser("ranking", help="Read the official contest-wide team leaderboard")
+    rank.add_argument("--workspace", "-w")
+    rank.add_argument("--refresh", action="store_true", help="Refresh even if the local board is fresh")
+    rank.add_argument("--json", action="store_true")
+    rank.set_defaults(func=run_ranking)
 
     s_hi = sub.add_parser("history", help="Inspect problem score history and per-case ratios")
     s_hi.add_argument("problem", nargs="?")

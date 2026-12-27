@@ -45,7 +45,15 @@ def dispatch_next(runtime: Any, workspace: Path, snapshot: dict, backoff: dict, 
                   preflight: Callable[..., dict[str, Any]] | None = None) -> None:
     """Promote one requested candidate or upload one approved pending item, then stop."""
     now = time.monotonic()
-    queue = snapshot.get("submission_queue", [])
+    queue = list(snapshot.get("submission_queue", []))
+    # Controlled-throttle tomography probes ([CAL-*]) are dispatched FIFO so a negative
+    # estimated delta never starves a calibration shot behind higher-priority exploit
+    # candidates. Non-probe items keep the priority order produced by the bridge.
+    cal = [it for it in queue if it.get("kind") == "pending"
+           and str(it.get("note") or "").startswith("[CAL-")]
+    cal.sort(key=lambda it: (str(it.get("queued_at") or ""), str(it.get("title") or "")))
+    cal_ids = {id(it) for it in cal}
+    queue = cal + [it for it in queue if id(it) not in cal_ids]
     for item in queue:
         if not item.get("gates", {}).get("all_pass"):
             continue

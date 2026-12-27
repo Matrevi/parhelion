@@ -92,4 +92,18 @@ final class DevicePoolDecodingTests: XCTestCase {
         XCTAssertEqual(digest.summary?.incompat, true)
         XCTAssertEqual(digest.hint, "CPU TmSim incompatibility")
     }
+
+    func testCANNLabStatusEqualityIgnoresGeneratedAtTimestamp() throws {
+        let decoder = JSONDecoder()
+        let base: [String: Any] = [
+            "ok": true, "active_host": "npu", "pool": ["npu"],
+            "accounts": [], "external_ssh_hosts": [], "polls": [],
+            "generated_at": "2026-12-27T10:00:00Z",
+        ]
+        var later = base
+        later["generated_at"] = "2026-12-27T10:00:03Z"
+        let first = try decoder.decode(CANNLabStatusResponse.self, from: JSONSerialization.data(withJSONObject: base))
+        let second = try decoder.decode(CANNLabStatusResponse.self, from: JSONSerialization.data(withJSONObject: later))
+        XCTAssertEqual(first, second)
+    }
 }

@@ -27,6 +27,7 @@ from __future__ import annotations
 import datetime
 import json
 import math
+import os
 import pathlib
 import statistics
 from collections import Counter
@@ -68,18 +69,60 @@ def _report(path: pathlib.Path) -> Any:
 
 
 def _reports(workspace: pathlib.Path, title: str, sha: str = "*"):
-    for path in sorted((workspace / "results" / title).glob(f"{sha}/bench-runs/*/report.json")):
+    root = workspace / "results" / title
+    if sha != "*" and "*" not in sha and "?" not in sha and "[" not in sha:
+        bench_dir = root / sha / "bench-runs"
+        if not bench_dir.is_dir():
+            return
+        run_paths: list[pathlib.Path] = []
+        try:
+            with os.scandir(bench_dir) as runs:
+                for run_ent in runs:
+                    if not run_ent.is_dir():
+                        continue
+                    rp = os.path.join(run_ent.path, "report.json")
+                    if os.path.isfile(rp):
+                        run_paths.append(pathlib.Path(rp))
+        except OSError:
+            return
+        for path in sorted(run_paths):
+            doc = _report(path)
+            if isinstance(doc, dict) and doc.get("formal") is True and doc.get("sha") == sha:
+                yield doc
+        return
+    for path in sorted(root.glob(f"{sha}/bench-runs/*/report.json")):
         doc = _report(path)
         if isinstance(doc, dict) and doc.get("formal") is True and doc.get("sha") == path.parents[2].name:
             yield doc
 
 
 def _report_stats(workspace: pathlib.Path, title: str) -> Iterator[tuple[int, pathlib.Path]]:
-    for path in (workspace / "results" / title).glob("*/bench-runs/*/report.json"):
-        try:
-            yield path.stat().st_mtime_ns, path
-        except OSError:
-            continue
+    root = workspace / "results" / title
+    if not root.is_dir():
+        return
+    try:
+        with os.scandir(root) as shas:
+            for sha_ent in shas:
+                if not sha_ent.is_dir():
+                    continue
+                bench_dir = os.path.join(sha_ent.path, "bench-runs")
+                if not os.path.isdir(bench_dir):
+                    continue
+                try:
+                    with os.scandir(bench_dir) as runs:
+                        for run_ent in runs:
+                            if not run_ent.is_dir():
+                                continue
+                            rp = os.path.join(run_ent.path, "report.json")
+                            try:
+                                st = os.stat(rp)
+                            except OSError:
+                                continue
+                            yield st.st_mtime_ns, pathlib.Path(rp)
+                except OSError:
+                    continue
+    except OSError:
+        return
 
 
 def local_catalog(workspace: pathlib.Path, title: str) -> tuple[Any, list[str]]:

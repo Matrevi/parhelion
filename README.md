@@ -50,6 +50,18 @@ parhelion/
         └── state/                     # scheduler_state.json, backfill_ledger.jsonl, verified_escapes.json, agent_bus.db
 ```
 
+## Team leaderboard
+
+Open **排行榜 / Leaderboard** in the sidebar. The table keeps the official rank when filtering by team, school or member. **新疆大学 / XJU** includes teams in the published roster without a current score row. An unranked team has dashes in the numeric columns, while a ranked team can have a score of zero.
+
+**提交发数 / Submissions** shows each team's cumulative submission count from CANNJudge next to its score. The footer totals submissions for ranked teams in the current results. **尝试题数 / Tried** counts distinct problems attempted.
+
+**今日提交 / Today** uses Beijing calendar days. CANNJudge publishes cumulative totals. Parhelion retains counters from existing leaderboard and dashboard refreshes. An unchanged count across midnight establishes a full-day baseline. Otherwise, **+N** counts submissions since the first observation shown in the header, so **+0** can include earlier activity. For the home team, **≥N** shows a higher lower bound from unique judge receipts since midnight. The two counts are never added together. Missing or ambiguous observations show a dash.
+
+`opsb ranking --workspace <path> --json` returns standings and the derived fields `today_since`, `today` and `today_kind` when available. `--refresh` bypasses the 30-second cache. The page refreshes once a minute while open unless polling is set to Manual. A failed refresh retains the previous successful board with its original timestamp and hides daily counts from a previous day.
+
+For the 11th ICT operator final, **同步公示 / Sync roster** reads the public Huawei announcement into `$PARHELION_HOME/rosters/<contest_id>/teams.json`. The default home is `~/.parhelion`. An optional local `members.json` maps XJU team names to arrays of three records with `mask`, `name` and `source` (`user`, `inferred` or `masked`), in published order. Keep this file owner-only (0600). Only unique team matches with unchanged masks can display local names. A dagger marks unverified inferences. Use the eye button to return to the published names. Roster sync never uploads or overwrites these local additions.
+
 ## Multi-Harness Agent Mesh (v3.2)
 
 The fifth sidebar tab「Agent 协作流 / Agent Mesh」renders the whole collaboration topology on one canvas:

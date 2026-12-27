@@ -111,8 +111,12 @@ def remote_case_process(repo, sha, host, cfg, env_script):
         multiplex = [] if os.environ.get("OPSB_SSH_MULTIPLEX") == "0" else [
             "-o", "ControlMaster=auto", "-o", "ControlPersist=120", "-o", "ControlPath=/tmp/opsb-ssh-%C",
         ]
-        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *multiplex,
-               "--", host, "bash -lc " + shlex.quote(shell)]
+        cmd = [
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+            "-o", "TCPKeepAlive=yes", "-o", "ConnectionAttempts=2",
+            *multiplex, "--", host, "bash -lc " + shlex.quote(shell),
+        ]
         with subprocess.Popen(cmd, stdin=payload, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
             yield proc

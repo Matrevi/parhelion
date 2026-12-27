@@ -209,6 +209,7 @@ def canonical(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 _ROWS: dict[str, tuple[tuple[int, int], list[dict[str, Any]]]] = {}
+_CANONICAL_ROWS: dict[str, tuple[tuple[int, int], list[dict[str, Any]]]] = {}
 
 
 def read_rows(path: pathlib.Path) -> list[dict[str, Any]]:
@@ -239,8 +240,20 @@ def ledger_path(workspace: pathlib.Path) -> pathlib.Path:
 
 def load(workspace: pathlib.Path, title: str | None = None) -> list[dict[str, Any]]:
     """Canonical receipt rows of the workspace (optionally of one problem), in file order."""
-    rows = canonical(read_rows(ledger_path(workspace)))
-    return [r for r in rows if title is None or r.get("title") == title]
+    path = ledger_path(workspace)
+    key = str(path)
+    try:
+        stat = path.stat()
+        sig = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return []
+    hit = _CANONICAL_ROWS.get(key)
+    if hit is None or hit[0] != sig:
+        rows = canonical(read_rows(path))
+        _CANONICAL_ROWS[key] = hit = (sig, rows)
+    if title is None:
+        return [dict(r) for r in hit[1]]
+    return [dict(r) for r in hit[1] if r.get("title") == title]
 
 
 def case_points(time_us: float | None, tbest_us: float | None) -> float:

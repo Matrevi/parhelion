@@ -41,6 +41,92 @@ def live_board_path(workspace: Path) -> Path:
     return workspace / "results" / "scoring-evidence" / "live-board-tbest.json"
 
 
+def decay_anchors_path(workspace: Path) -> Path:
+    return workspace / "results" / "scoring-evidence" / "board-decay-anchors.json"
+
+
+def _record_decay_anchors(workspace: Path, updated_problems: dict[str, Any], now_iso: str) -> None:
+    """Persist empirical live-board decay ratios (`live_score / judged_score`) before newer submits overwrite them."""
+    outcomes = read_jsonl(workspace / "results" / "submit-queue-outcome.jsonl")
+    if not outcomes:
+        return
+    judged_by_sid: dict[str, tuple[str, str, str, float]] = {}
+    for row in outcomes:
+        sid = str(row.get("submission_id") or "").strip()
+        if not sid or str(row.get("status") or "") not in ("Pass", "Accepted"):
+            continue
+        sc = row.get("score")
+        if not isinstance(sc, (int, float)) or isinstance(sc, bool) or float(sc) <= 0.0:
+            sc = row.get("official_score")
+        if not isinstance(sc, (int, float)) or isinstance(sc, bool) or float(sc) <= 0.0:
+            continue
+        ts = str(row.get("submitted_at") or row.get("finished_at") or "").strip()
+        if not ts:
+            continue
+        judged_by_sid.setdefault(
+            sid,
+            (str(row.get("title") or ""), str(row.get("canonical_sha") or row.get("sha") or ""), ts, float(sc)),
+        )
+    if not judged_by_sid:
+        return
+
+    ap = decay_anchors_path(workspace)
+    existing = read_json(ap, {})
+    problems_map: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(existing, dict) and isinstance(existing.get("problems"), dict):
+        for k, v in existing["problems"].items():
+            if isinstance(v, list):
+                problems_map[str(k)] = [item for item in v if isinstance(item, dict)]
+
+    changed = False
+    for title, pdata in updated_problems.items():
+        if not isinstance(pdata, dict):
+            continue
+        sid = str(pdata.get("board_submission_id") or "").strip()
+        obs_raw = pdata.get("our_score")
+        if not sid or sid not in judged_by_sid:
+            continue
+        if not isinstance(obs_raw, (int, float)) or isinstance(obs_raw, bool) or float(obs_raw) <= 0.0:
+            continue
+        j_title, sha, judged_at, judged_sc = judged_by_sid[sid]
+        if j_title and j_title != title:
+            continue
+        obs_sc = round(float(obs_raw), 2)
+        if obs_sc >= judged_sc - 0.05:
+            continue
+        gamma = round(max(0.5, min(1.0, obs_sc / judged_sc)), 4)
+        if not (0.5 <= gamma < 1.0):
+            continue
+        entry = {
+            "submission_id": sid,
+            "sha": sha,
+            "judged_at": judged_at,
+            "judged_score": round(judged_sc, 2),
+            "observed_at": now_iso,
+            "observed_score": obs_sc,
+            "gamma": gamma,
+            "tbest": list((pdata.get("tbest") or [])[:5]),
+        }
+        cur_list = problems_map.setdefault(title, [])
+        replaced = False
+        for idx, prev in enumerate(cur_list):
+            if str(prev.get("submission_id") or "") == sid:
+                if prev != entry:
+                    cur_list[idx] = entry
+                    changed = True
+                replaced = True
+                break
+        if not replaced:
+            cur_list.append(entry)
+            cur_list.sort(key=lambda item: str(item.get("observed_at") or ""))
+            if len(cur_list) > 20:
+                del cur_list[:-20]
+            changed = True
+
+    if changed:
+        _atomic_write_json(ap, {"schema_version": 1, "updated_at": now_iso, "problems": problems_map})
+
+
 def _lock_path(workspace: Path) -> Path:
     return workspace / "results" / "scoring-evidence" / ".board-refresh.lock"
 
@@ -475,6 +561,10 @@ def refresh_board_and_recalibrate(
             if board_scope(workspace) != scope:
                 return {"ok": True, "skipped": True, "reason": "team_changed"}
             _atomic_write_json(bp, payload)
+            try:
+                _record_decay_anchors(workspace, updated_problems, now_iso)
+            except Exception:
+                pass
             if not scope:
                 _atomic_write_json(snap_path, snap)
 
@@ -487,7 +577,7 @@ def refresh_board_and_recalibrate(
                         cwd=str(SUPERVISOR_ROOT),
                         capture_output=True,
                         text=True,
-                        timeout=30.0,
+                        timeout=600.0,
                     )
                     calibrated_ok = proc.returncode == 0
                 except Exception:

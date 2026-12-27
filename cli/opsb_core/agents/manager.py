@@ -556,7 +556,10 @@ class AgentMeshManager:
         self._runners: dict[str, _WorkerRunner] = {}
         self._inbox_wakes: dict[tuple[Path, str], _InboxWake] = {}
         self._doctor_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._doctor_refreshing = False
         self._native_cache: dict[str, tuple[float, tuple[dict[str, Any], list[dict[str, Any]]]]] = {}
+        self._native_refreshing: set[str] = set()
+        self._obs_lock = threading.Lock()
         self._ws_signals_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._usage_monitor = UsageMonitor()
         self._hubs: dict[str, EventHub] = {}
@@ -1419,23 +1422,36 @@ class AgentMeshManager:
 
     def _cached_doctor(self) -> dict[str, Any]:
         now = time.monotonic()
-        ts, data = self._doctor_cache
-        if data and (now - ts) < 6.0:
-            return data
+        with self._obs_lock:
+            ts, data = self._doctor_cache
+            if data and (now - ts) < 60.0:
+                return data
+            if data:
+                if not self._doctor_refreshing:
+                    self._doctor_refreshing = True
+
+                    def _refresh_doctor() -> None:
+                        try:
+                            fresh = doctor_drivers()
+                        except Exception:
+                            fresh = {"active_driver": get_active_driver_kind(), "diagnostics": []}
+                        with self._obs_lock:
+                            self._doctor_cache = (time.monotonic(), fresh)
+                            self._doctor_refreshing = False
+
+                    threading.Thread(target=_refresh_doctor, daemon=True, name="opsb-doctor-refresh").start()
+                return data
         try:
             fresh = doctor_drivers()
         except Exception:
             fresh = {"active_driver": get_active_driver_kind(), "diagnostics": []}
-        self._doctor_cache = (now, fresh)
+        with self._obs_lock:
+            self._doctor_cache = (time.monotonic(), fresh)
         return fresh
 
-    def _observed_driver_sessions(self, workspace: Path, active_driver: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """Return (primary_orchestrator_session, native_subagents) from a single cached GUI observation."""
-        key = f"{workspace.expanduser().resolve()}::{active_driver}"
-        now = time.monotonic()
-        cached = self._native_cache.get(key)
-        if cached and (now - cached[0]) < 3.5:
-            return cached[1]
+    def _compute_observed_driver_sessions(
+        self, workspace: Path, active_driver: str,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         primary: dict[str, Any] = {}
         subs: list[dict[str, Any]] = []
         try:
@@ -1463,8 +1479,34 @@ class AgentMeshManager:
                 primary = rows[0]
         except Exception:
             primary, subs = {}, []
-        res = (primary, subs)
-        self._native_cache[key] = (now, res)
+        return (primary, subs)
+
+    def _observed_driver_sessions(self, workspace: Path, active_driver: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Return (primary_orchestrator_session, native_subagents) from a single cached GUI observation."""
+        key = f"{workspace.expanduser().resolve()}::{active_driver}"
+        now = time.monotonic()
+        with self._obs_lock:
+            cached = self._native_cache.get(key)
+            if cached and (now - cached[0]) < 5.0:
+                return cached[1]
+            if cached is not None:
+                if key not in self._native_refreshing:
+                    self._native_refreshing.add(key)
+
+                    def _refresh_native() -> None:
+                        try:
+                            res = self._compute_observed_driver_sessions(workspace, active_driver)
+                            with self._obs_lock:
+                                self._native_cache[key] = (time.monotonic(), res)
+                        finally:
+                            with self._obs_lock:
+                                self._native_refreshing.discard(key)
+
+                    threading.Thread(target=_refresh_native, daemon=True, name="opsb-native-observe").start()
+                return cached[1]
+        res = self._compute_observed_driver_sessions(workspace, active_driver)
+        with self._obs_lock:
+            self._native_cache[key] = (time.monotonic(), res)
         return res
 
     @staticmethod

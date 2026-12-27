@@ -1106,7 +1106,7 @@ def _wait_and_fetch_score(
     title: str,
     submission_id: str,
     session_file: str = "",
-    ranking_retry_delays: tuple[float, ...] = (),
+    ranking_retry_delays: tuple[float, ...] = (1.5, 3.0),
     submitted_at: str = "",
     evidence: dict | None = None,
 ) -> tuple[str, float | None, list[float], list[float]]:

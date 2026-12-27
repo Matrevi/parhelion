@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
+    CONFIG_DIR,
     SUPERVISOR_ROOT,
     invalidate_ttl_cache,
     read_jsonl,
@@ -38,10 +39,12 @@ def _queue_fingerprint(workspace: Path) -> str:
         parts.append(str(p.stat().st_mtime_ns) if p.is_file() else "0")
     st_file = workspace_state_dir(workspace) / "scheduler_state.json"
     parts.append(str(st_file.stat().st_mtime_ns) if st_file.is_file() else "0")
+    accts_file = CONFIG_DIR / "cj_accounts.json"
+    parts.append(str(accts_file.stat().st_mtime_ns) if accts_file.is_file() else "0")
     return "|".join(parts)
 
 
-DEFAULT_BRIDGE_TIMEOUT_SEC = 30.0
+DEFAULT_BRIDGE_TIMEOUT_SEC = 300.0
 _FAILURE_BACKOFF: dict[tuple[str, str], float] = {}
 
 
@@ -72,7 +75,7 @@ def invoke_bridge(workspace: Path, subcmd: str = "status", extra: list[str] | No
     fp = _queue_fingerprint(workspace) if use_cache else ""
     key = (str(workspace), subcmd)
     if use_cache:
-        cached = read_ttl_cache("scheduler_bridge", ttl_sec=15.0, fingerprint=fp)
+        cached = read_ttl_cache("scheduler_bridge", ttl_sec=180.0, fingerprint=fp)
         if isinstance(cached, dict):
             return cached
         if time.monotonic() < _FAILURE_BACKOFF.get(key, 0.0):

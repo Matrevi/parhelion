@@ -7,6 +7,8 @@ Judge 算子提交辅助工具
 
 import argparse
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import json
 import time
 import os
@@ -92,6 +94,20 @@ class JudgeClient:
 
     def __init__(self, session_file=None):
         self.session = requests.Session()
+        # Safe idempotent retry only for read-only verbs (never auto-retry POST uploads/submits).
+        retry = Retry(
+            total=3,
+            connect=3,
+            read=2,
+            status=3,
+            backoff_factor=0.6,
+            status_forcelist=(502, 503, 504),
+            allowed_methods=frozenset({"GET", "HEAD", "OPTIONS"}),
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         self.user_id = None
         self.user_info = None
         self.session_file = Path(session_file or DEFAULT_SESSION_FILE).expanduser()

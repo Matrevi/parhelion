@@ -73,21 +73,124 @@ extension ContestStore {
     }
 
     private func applyColdSnapshot(_ localSnap: SupervisorSnapshot, fetchStartedAt: Date) {
-        snapshot = localSnap
-        hotStore.applyColdSeed(from: localSnap)
-        if let bt = localSnap.scheduler.breakthroughThreshold, Date() >= breakthroughThresholdHoldUntil {
+        var merged = localSnap
+        let now = Date()
+        if !pendingJudgeEnabledById.isEmpty {
+            var slots = pendingJudgeAccounts ?? merged.auth.judgeAccounts ?? []
+            for idx in slots.indices {
+                if let pending = pendingJudgeEnabledById[slots[idx].id] {
+                    slots[idx].enabled = pending
+                }
+            }
+            merged.auth.judgeAccounts = slots
+            if let primary = slots.first(where: { $0.isPrimary }) {
+                merged.auth.judge.loggedIn = primary.loggedIn
+            }
+        } else if now < judgeAccountsHoldUntil, fetchStartedAt < judgeAccountsMutatedAt, let pending = pendingJudgeAccounts {
+            merged.auth.judgeAccounts = pending
+            if let primary = pending.first(where: { $0.isPrimary }) {
+                merged.auth.judge.loggedIn = primary.loggedIn
+            }
+        } else if fetchStartedAt >= judgeAccountsMutatedAt || now >= judgeAccountsHoldUntil {
+            pendingJudgeAccounts = nil
+        }
+
+        if now < captainHoldUntil, fetchStartedAt < captainMutatedAt, let cap = pendingCaptainAccountId {
+            merged.contest.captainAccountId = cap
+        } else if fetchStartedAt >= captainMutatedAt || now >= captainHoldUntil {
+            pendingCaptainAccountId = nil
+        }
+
+        snapshot = merged
+        hotStore.applyColdSeed(from: merged)
+        if let bt = merged.scheduler.breakthroughThreshold, now >= breakthroughThresholdHoldUntil {
             breakthroughThreshold = bt
         }
-        if !didSetLangLocally, let rawLang = localSnap.language, let parsed = AppLanguage(rawValue: rawLang) {
+        if !didSetLangLocally, let rawLang = merged.language, let parsed = AppLanguage(rawValue: rawLang) {
             lang = parsed
             UserDefaults.standard.set(parsed.rawValue, forKey: "parhelion.lang")
         }
-        if selectedProblemTitle == nil || !localSnap.problems.contains(where: { $0.title == selectedProblemTitle }) {
-            selectedProblemTitle = localSnap.problems.first?.title
+        if selectedProblemTitle == nil || !merged.problems.contains(where: { $0.title == selectedProblemTitle }) {
+            selectedProblemTitle = merged.problems.first?.title
         }
         clearColdError()
         pruneSettling(confirmedAt: fetchStartedAt)
-        Task { [weak self] in await self?.reloadBackfillStatusIfNeeded(localSnap) }
+        Task { [weak self] in await self?.reloadBackfillStatusIfNeeded(merged) }
+    }
+
+    func applyJudgeAccounts(_ accounts: [JudgeAccountSlot]) {
+        var merged = accounts
+        if !pendingJudgeEnabledById.isEmpty {
+            for idx in merged.indices {
+                if let pending = pendingJudgeEnabledById[merged[idx].id] {
+                    merged[idx].enabled = pending
+                }
+            }
+        }
+        let now = Date()
+        judgeAccountsMutatedAt = now
+        judgeAccountsHoldUntil = now.addingTimeInterval(15.0)
+        pendingJudgeAccounts = merged
+        if var snap = snapshot {
+            snap.auth.judgeAccounts = merged
+            if let primary = merged.first(where: { $0.isPrimary }) {
+                snap.auth.judge.loggedIn = primary.loggedIn
+            }
+            snapshot = snap
+        }
+    }
+
+    func setJudgeAccountEnabledOptimistic(id: String, enabled: Bool) {
+        let now = Date()
+        pendingJudgeEnabledById[id] = enabled
+        judgeAccountsMutatedAt = now
+        judgeAccountsHoldUntil = now.addingTimeInterval(15.0)
+        guard var snap = snapshot, var slots = snap.auth.judgeAccounts else { return }
+        if let idx = slots.firstIndex(where: { $0.id == id }) {
+            slots[idx].enabled = enabled
+            snap.auth.judgeAccounts = slots
+            pendingJudgeAccounts = slots
+            snapshot = snap
+        }
+    }
+
+    func finishJudgeAccountToggle(
+        id: String,
+        targetEnabled: Bool,
+        resultAccounts: [JudgeAccountSlot]?,
+        failed: Bool,
+        previousEnabled: Bool
+    ) {
+        if pendingJudgeEnabledById[id] == targetEnabled {
+            pendingJudgeEnabledById.removeValue(forKey: id)
+        }
+        if let resultAccounts {
+            applyJudgeAccounts(resultAccounts)
+            return
+        }
+        if failed {
+            let now = Date()
+            judgeAccountsMutatedAt = now
+            judgeAccountsHoldUntil = now.addingTimeInterval(10.0)
+            guard var snap = snapshot, var slots = snap.auth.judgeAccounts else { return }
+            if let idx = slots.firstIndex(where: { $0.id == id }) {
+                slots[idx].enabled = previousEnabled
+                snap.auth.judgeAccounts = slots
+                pendingJudgeAccounts = slots
+                snapshot = snap
+            }
+        }
+    }
+
+    func applyCaptainAccount(_ id: String) {
+        let now = Date()
+        captainMutatedAt = now
+        captainHoldUntil = now.addingTimeInterval(15.0)
+        pendingCaptainAccountId = id
+        if var snap = snapshot {
+            snap.contest.captainAccountId = id
+            snapshot = snap
+        }
     }
 
     /// Only clear errors produced by the cold path; user-action errors stay visible.

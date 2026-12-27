@@ -286,6 +286,7 @@ def set_judge_account_enabled(account_id: str, enabled: bool) -> dict[str, Any]:
     if not found:
         return {"ok": False, "error": f"Unknown account slot: {account_id}"}
     _save_accounts_registry(reg)
+    _invalidate_judge_auth_caches()
     return {"ok": True, "accounts": list_judge_accounts()}
 
 
@@ -335,7 +336,7 @@ def logout_judge(account_id: str = "primary", *, forget_password: bool = False) 
     if forget_password:
         return forget_judge_password(account_id)
     _invalidate_judge_auth_caches()
-    return {"ok": True}
+    return {"ok": True, "accounts": list_judge_accounts()}
 
 
 @_locked_accounts()
@@ -374,15 +375,15 @@ def import_judge_session(src_path: str, label: str = "") -> dict[str, Any]:
         }
     )
     _save_accounts_registry(reg)
+    _invalidate_judge_auth_caches()
     return {"ok": True, "account_id": aid, "user_id": uid, "accounts": list_judge_accounts()}
 
 
-def read_gitcode_status(use_cache: bool = True) -> dict[str, Any]:
-    if use_cache:
-        cached = read_ttl_cache("gc_auth", ttl_sec=120.0)
-        if isinstance(cached, dict):
-            return cached
+_GC_REFRESH_LOCK = threading.Lock()
+_GC_REFRESHING = False
 
+
+def _probe_gitcode_status_sync() -> dict[str, Any]:
     gc_bin = find_gc_bin()
     info: dict[str, Any] = {"logged_in": False, "cli_path": gc_bin, "username": None, "protocol": "https"}
     if Path(gc_bin).is_file():
@@ -408,6 +409,33 @@ def read_gitcode_status(use_cache: bool = True) -> dict[str, Any]:
             info["error"] = str(exc)[:160]
     write_ttl_cache("gc_auth", info)
     return info
+
+
+def read_gitcode_status(use_cache: bool = True) -> dict[str, Any]:
+    global _GC_REFRESHING
+    if use_cache:
+        cached = read_ttl_cache("gc_auth", ttl_sec=120.0)
+        if isinstance(cached, dict):
+            return cached
+        # Stale-while-revalidate: serve a recent cached GitCode status immediately and refresh
+        # in the background so cold snapshots never stall ~700ms on `gc auth status`.
+        stale = read_ttl_cache("gc_auth", ttl_sec=3600.0)
+        if isinstance(stale, dict):
+            with _GC_REFRESH_LOCK:
+                if not _GC_REFRESHING:
+                    _GC_REFRESHING = True
+
+                    def _bg() -> None:
+                        global _GC_REFRESHING
+                        try:
+                            _probe_gitcode_status_sync()
+                        finally:
+                            with _GC_REFRESH_LOCK:
+                                _GC_REFRESHING = False
+
+                    threading.Thread(target=_bg, daemon=True, name="opsb-gc-auth-refresh").start()
+            return stale
+    return _probe_gitcode_status_sync()
 
 
 def get_auth_status(use_cache: bool = True) -> dict[str, Any]:

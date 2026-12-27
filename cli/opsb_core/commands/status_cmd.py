@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 
 from ..config import ConfigRepository
+from ..device_hosts import assignment, device_hosts
 from ..ipc_bridge import invoke_bridge, merge_bridge_enrichment
 from ..services.auth_service import get_auth_status
 from ..services.backfill_status_service import probe_backfill_compact
@@ -31,12 +33,39 @@ def run_status(args: argparse.Namespace) -> int:
         merge_bridge_enrichment(payload, bridge)
 
     probs_by_title = {p["title"]: p for p in payload["problems"]}
-    ssh_host = cfg.get("npu_ssh_host") or payload["contest"].get("npu_ssh_host") or "npu"
+    pool_hosts = device_hosts(cfg)
+    ssh_host = pool_hosts[0] if pool_hosts else (cfg.get("npu_ssh_host") or payload["contest"].get("npu_ssh_host") or "npu")
+    host_map = assignment(cfg, ws) if len(pool_hosts) > 1 else {p["title"]: ssh_host for p in payload["problems"]}
+    payload["host_assignment"] = host_map
 
     if getattr(args, "offline_npu", False):
-        payload["npu"] = {"online": False, "ssh_host": ssh_host, "skipped": True, "die_locks": [], "tasks": []}
+        offline_npu = {"online": False, "ssh_host": ssh_host, "skipped": True, "die_locks": [], "tasks": []}
+        payload["npu"] = offline_npu
+        payload["npu_hosts"] = {
+            h: {"online": False, "ssh_host": h, "skipped": True, "die_locks": [], "tasks": []}
+            for h in (pool_hosts or [ssh_host])
+        }
+    elif len(pool_hosts) <= 1:
+        primary_npu = poll_npu_telemetry(ssh_host, probs_by_title)
+        payload["npu"] = primary_npu
+        payload["npu_hosts"] = {ssh_host: primary_npu}
     else:
-        payload["npu"] = poll_npu_telemetry(ssh_host, probs_by_title)
+        npu_by_host: dict[str, dict] = {}
+        with ThreadPoolExecutor(max_workers=min(6, len(pool_hosts))) as pool:
+            futs = {h: pool.submit(poll_npu_telemetry, h, probs_by_title) for h in pool_hosts}
+            for h, fut in futs.items():
+                try:
+                    npu_by_host[h] = fut.result(timeout=9.0)
+                except Exception as exc:
+                    npu_by_host[h] = {
+                        "online": False,
+                        "ssh_host": h,
+                        "error": str(exc)[:220],
+                        "die_locks": [],
+                        "tasks": [],
+                    }
+        payload["npu"] = npu_by_host.get(ssh_host) or {"online": False, "ssh_host": ssh_host, "die_locks": [], "tasks": []}
+        payload["npu_hosts"] = npu_by_host
 
     # `scheduler.backfill` — passthrough of the B0 auto-backfill lane (scheduler/backfill.py).
     # Hand-assembled here because `build_status()` never sees `SchedulerEngine.summary()`.
@@ -73,22 +102,26 @@ def run_status(args: argparse.Namespace) -> int:
             f"Score: {c['weighted_score']:.2f} / {c['max_weighted_score']} (weighted) | "
             f"Raw: {c['raw_score']:.2f} / {c['max_raw_score']} | Passing: {c['passing_count']}/{c['problem_count']}"
         )
-    if npu.get("online"):
-        dev = npu.get("primary_npu") or {}
-        cpu = npu.get("cpu") or {}
-        mem = npu.get("memory") or {}
-        locks = ", ".join(
-            f"die{lk['die']}:{lk['state']}" + (f"({lk['problem']}·{lk['stage']})" if lk["state"] == "HELD" else "")
-            for lk in npu.get("die_locks", [])
-        )
-        print(
-            f"NPU [{ssh_host}]: {dev.get('soc_name')} · SDK {npu.get('sdk_version')} | "
-            f"AICore {dev.get('aicore_pct')}% | HBM {dev.get('hbm_used_mib')}/{dev.get('hbm_total_mib')} MiB | "
-            f"{dev.get('power_w')}W {dev.get('temp_c')}°C | CPU {cpu.get('cores')}c load {cpu.get('load_1m')} | "
-            f"RAM {mem.get('used_gib')}/{mem.get('total_gib')} GiB | {locks}"
-        )
-    else:
-        print(f"NPU [{ssh_host}]: OFFLINE ({npu.get('error', 'skipped')})")
+    npu_hosts_map = payload.get("npu_hosts") or {ssh_host: npu}
+    for h_alias, h_npu in npu_hosts_map.items():
+        pinned_cnt = sum(1 for v in host_map.values() if v == h_alias)
+        pin_tag = f" ({pinned_cnt}p)" if len(npu_hosts_map) > 1 else ""
+        if h_npu.get("online"):
+            dev = h_npu.get("primary_npu") or {}
+            cpu = h_npu.get("cpu") or {}
+            mem = h_npu.get("memory") or {}
+            locks = ", ".join(
+                f"die{lk['die']}:{lk['state']}" + (f"({lk['problem']}·{lk['stage']})" if lk["state"] == "HELD" else "")
+                for lk in h_npu.get("die_locks", [])
+            )
+            print(
+                f"NPU [{h_alias}{pin_tag}]: {dev.get('soc_name')} · SDK {h_npu.get('sdk_version')} | "
+                f"AICore {dev.get('aicore_pct')}% | HBM {dev.get('hbm_used_mib')}/{dev.get('hbm_total_mib')} MiB | "
+                f"{dev.get('power_w')}W {dev.get('temp_c')}°C | CPU {cpu.get('cores')}c load {cpu.get('load_1m')} | "
+                f"RAM {mem.get('used_gib')}/{mem.get('total_gib')} GiB | {locks}"
+            )
+        else:
+            print(f"NPU [{h_alias}{pin_tag}]: OFFLINE ({h_npu.get('error', 'skipped')})")
 
     print(
         f"Gate & Quota: Cooldown {s['cooldown_remaining_sec']}s/{s['rate_limit_gap_sec']}s | "
