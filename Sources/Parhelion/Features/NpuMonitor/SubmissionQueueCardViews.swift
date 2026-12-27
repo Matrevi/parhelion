@@ -19,6 +19,11 @@ struct CandidateSubmissionCardView: View {
 
     var body: some View {
         let isCrit = item.badge == "CRITICAL RESTORE"
+        let problem = store.snapshot?.problems.first(where: { $0.title == item.title })
+        let equivBest = item.bestScore ?? problem?.bestScore
+        let equivBestRank = item.bestEstimatedRank ?? problem?.bestEstimatedRank
+        let rankTiers = problem?.rankTiers ?? []
+        let tierRefScore = item.estimatedScore ?? (item.currentScore > 0 ? item.currentScore : nil)
         let expDelta = (item.estimatedScore ?? item.currentScore) - item.currentScore
         let noiseFloor = hotStore.schedulerHot?.noiseFloorDelta ?? store.snapshot?.scheduler.noiseFloorDelta ?? 1.9
         let exploreOn = (item.gates.exploreEligible ?? false) || item.badge.uppercased().contains("EXPLORE")
@@ -40,26 +45,47 @@ struct CandidateSubmissionCardView: View {
                         .background(Capsule().fill(rankIndex == 1 ? Color.accentColor : Color.primary.opacity(0.08)))
 
                     DifficultyBadge(difficulty: item.difficulty)
-                    Text(item.title).font(.system(size: 13, weight: .bold))
-                    Text(item.shortSha).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(item.title)
+                        .font(.system(size: 13, weight: .bold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(item.shortSha)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                     Text("· \(Formatters.shortTimestamp(item.queuedAt))")
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
-                    Spacer()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 4)
+                    if let refScore = tierRefScore, refScore > 0, !rankTiers.isEmpty {
+                        RankTierBadgeView(
+                            problemTitle: item.title,
+                            score: refScore,
+                            tiers: rankTiers,
+                            totalTeams: problem?.totalTeams,
+                            lang: lang,
+                            isEstimated: item.estimatedScore != nil
+                        )
+                    }
                     if let btd = item.breakthroughDelta, btd >= store.breakthroughThreshold {
                         SemanticPill(
                             text: String(format: "%@ %+.2f", lang.tr("预计突破", "BREAKTHROUGH"), btd),
                             icon: "flame.fill",
                             compact: true
                         )
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                     if let rank = item.archiveRank {
                         SemanticPill(text: lang.tr("候选第\(rank)名", "TOP \(rank)/3"), compact: true)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     SemanticPill(text: readableCandidateBadge(item, cdRem: cdRem))
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     QueueScoreCell(
                         title: lang.tr("提交前分数", "Before"),
                         main: String(format: "%.2f", item.currentScore),
@@ -82,6 +108,18 @@ struct CandidateSubmissionCardView: View {
                         delta: nil,
                         mainColor: .secondary
                     )
+                    Divider()
+                        .frame(height: 24)
+                        .padding(.horizontal, 2)
+                    QueueScoreCell(
+                        title: lang.tr("同代最高分", "Equiv Best"),
+                        main: (equivBest ?? 0) > 0 ? String(format: "%.2f", equivBest!) : "—",
+                        delta: nil,
+                        mainColor: Color(red: 0.48, green: 0.32, blue: 0.88),
+                        suffixText: equivBestRank.map { "~#\($0)" },
+                        suffixColor: Color(red: 0.48, green: 0.32, blue: 0.88).opacity(0.78)
+                    )
+                    .help(equivBestTooltip(problem: problem, equivBest: equivBest, equivBestRank: equivBestRank))
                 }
                 .padding(.vertical, 6)
                 .padding(.horizontal, 10)
@@ -160,6 +198,29 @@ struct CandidateSubmissionCardView: View {
         } message: {
             Text("\(item.title) (\(item.shortSha)) · \(item.badge)")
         }
+    }
+
+    private func equivBestTooltip(problem: ProblemItem?, equivBest: Double?, equivBestRank: Int?) -> String {
+        guard let best = equivBest, best > 0 else {
+            return lang.tr("暂无同代最高分记录", "No contemporary best score yet")
+        }
+        var parts: [String] = [
+            lang.tr(String(format: "同代最高分 %.2f", best), String(format: "Contemporary Equiv Best %.2f", best))
+        ]
+        if let rk = equivBestRank {
+            if let total = problem?.totalTeams, total > 0 {
+                parts.append(lang.tr("排行榜估计排名 ~#\(rk) / \(total)", "Estimated rank ~#\(rk) / \(total)"))
+            } else {
+                parts.append(lang.tr("排行榜估计排名 ~#\(rk)", "Estimated rank ~#\(rk)"))
+            }
+        }
+        if let sha = problem?.bestSha, !sha.isEmpty {
+            parts.append(String(sha.prefix(7)))
+        }
+        if let raw = problem?.rawBestScore, raw > 0 {
+            parts.append(lang.tr(String(format: "原始峰值 %.2f", raw), String(format: "Raw peak %.2f", raw)))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func readableCandidateBadge(_ item: SubmissionQueueItem, cdRem: Int) -> String {

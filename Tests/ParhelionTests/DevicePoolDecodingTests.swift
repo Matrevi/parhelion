@@ -106,4 +106,96 @@ final class DevicePoolDecodingTests: XCTestCase {
         let second = try decoder.decode(CANNLabStatusResponse.self, from: JSONSerialization.data(withJSONObject: later))
         XCTAssertEqual(first, second)
     }
+
+    func testSubmissionQueueItemDecodesBestScoreWithLegacyFallback() throws {
+        let decoder = JSONDecoder()
+        let base: [String: Any] = [
+            "id": "judge-1", "kind": "completed", "title": "ConcatD", "difficulty": 3,
+            "sha": "1234567890abcdef", "short_sha": "1234567", "note": "test",
+            "queued_at": "2026-12-27T18:00:00Z", "badge": "PASS ↑", "raw_status": "Pass",
+            "current_score": 71.37, "prior_score": 67.15, "actual_score": 72.91,
+            "wspt_priority": 10.0,
+            "gates": ["safety_ok": true, "noise_ok": true, "circuit_ok": true, "all_pass": true, "delta_expected": 1.0, "wspt_score": 3.0],
+            "can_approve": false, "can_skip": false, "can_restore": false,
+        ]
+        let legacy = try decoder.decode(SubmissionQueueItem.self, from: JSONSerialization.data(withJSONObject: base))
+        XCTAssertNil(legacy.bestScore)
+        XCTAssertNil(legacy.bestEstimatedRank)
+
+        let updated = base.merging(
+            ["best_score": 84.40, "best_estimated_rank": 11, "estimated_score": 85.06],
+            uniquingKeysWith: { _, new in new }
+        )
+        let current = try decoder.decode(SubmissionQueueItem.self, from: JSONSerialization.data(withJSONObject: updated))
+        XCTAssertEqual(current.bestScore, 84.40)
+        XCTAssertEqual(current.bestEstimatedRank, 11)
+        XCTAssertEqual(current.estimatedScore, 85.06)
+    }
+
+    func testRankTierPlacementDisplaysNextTargetTierAcrossAllRanges() throws {
+        let tiers = [
+            RankTierCutoff(rank: 50, score: 76.42),
+            RankTierCutoff(rank: 30, score: 79.79),
+            RankTierCutoff(rank: 10, score: 84.40),
+            RankTierCutoff(rank: 5, score: 85.45),
+            RankTierCutoff(rank: 3, score: 86.52),
+            RankTierCutoff(rank: 1, score: 90.82),
+        ]
+
+        // Already at #1 -> displays #1
+        let top1 = try XCTUnwrap(RankTierPlacement.evaluate(score: 91.00, tiers: tiers))
+        XCTAssertEqual(top1.reachedRank, 1)
+        XCTAssertEqual(top1.displayRank, 1)
+        XCTAssertEqual(top1.cutoffScore, 90.82)
+        XCTAssertNil(top1.nextRank)
+        XCTAssertEqual(top1.pillText(lang: .zh), "90.82 · 第1")
+        XCTAssertEqual(top1.pillText(lang: .en), "90.82 · #1")
+
+        // In Top 3 -> next tier is #1
+        let top3 = try XCTUnwrap(RankTierPlacement.evaluate(score: 87.00, tiers: tiers))
+        XCTAssertEqual(top3.reachedRank, 3)
+        XCTAssertEqual(top3.displayRank, 1)
+        XCTAssertEqual(top3.cutoffScore, 90.82)
+        XCTAssertEqual(top3.nextRank, 1)
+        XCTAssertEqual(top3.pillText(lang: .zh), "90.82 · 第1")
+
+        // In Top 5 -> next tier is Top 3
+        let top5 = try XCTUnwrap(RankTierPlacement.evaluate(score: 85.45, tiers: tiers))
+        XCTAssertEqual(top5.reachedRank, 5)
+        XCTAssertEqual(top5.displayRank, 3)
+        XCTAssertEqual(top5.cutoffScore, 86.52)
+        XCTAssertEqual(top5.pillText(lang: .zh), "86.52 · 前3")
+
+        // In Top 10 -> next tier is Top 5
+        let top10 = try XCTUnwrap(RankTierPlacement.evaluate(score: 84.40, tiers: tiers))
+        XCTAssertEqual(top10.reachedRank, 10)
+        XCTAssertEqual(top10.displayRank, 5)
+        XCTAssertEqual(top10.cutoffScore, 85.45)
+        XCTAssertEqual(top10.pillText(lang: .zh), "85.45 · 前5")
+        XCTAssertEqual(top10.pillText(lang: .zh, isEstimated: true), "~85.45 · 前5")
+
+        // In Top 30 -> next tier is Top 10
+        let top30 = try XCTUnwrap(RankTierPlacement.evaluate(score: 83.75, tiers: tiers))
+        XCTAssertEqual(top30.reachedRank, 30)
+        XCTAssertEqual(top30.displayRank, 10)
+        XCTAssertEqual(top30.cutoffScore, 84.40)
+        XCTAssertEqual(top30.nextRank, 10)
+        XCTAssertEqual(top30.pillText(lang: .zh), "84.40 · 前10")
+
+        // In Top 50 -> next tier is Top 30
+        let top50 = try XCTUnwrap(RankTierPlacement.evaluate(score: 77.00, tiers: tiers))
+        XCTAssertEqual(top50.reachedRank, 50)
+        XCTAssertEqual(top50.displayRank, 30)
+        XCTAssertEqual(top50.cutoffScore, 79.79)
+        XCTAssertEqual(top50.pillText(lang: .zh), "79.79 · 前30")
+
+        // Below Top 50 -> next tier is Top 50
+        let outside = try XCTUnwrap(RankTierPlacement.evaluate(score: 72.91, tiers: tiers))
+        XCTAssertNil(outside.reachedRank)
+        XCTAssertEqual(outside.displayRank, 50)
+        XCTAssertEqual(outside.cutoffScore, 76.42)
+        XCTAssertEqual(outside.nextRank, 50)
+        XCTAssertEqual(outside.pillText(lang: .zh), "76.42 · 前50")
+        XCTAssertEqual(outside.pillText(lang: .en), "76.42 · Top 50")
+    }
 }

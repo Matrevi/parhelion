@@ -16,6 +16,8 @@ struct SubmissionQueueItem: Codable, Identifiable, Hashable {
     let rawStatus: String
     let currentScore: Double
     let priorScore: Double?
+    let bestScore: Double?
+    let bestEstimatedRank: Int?
     let estimatedScore: Double?
     let actualScore: Double?
     let scoreUpperBound: Double?
@@ -57,6 +59,8 @@ struct SubmissionQueueItem: Codable, Identifiable, Hashable {
         case rawStatus = "raw_status"
         case currentScore = "current_score"
         case priorScore = "prior_score"
+        case bestScore = "best_score"
+        case bestEstimatedRank = "best_estimated_rank"
         case estimatedScore = "estimated_score"
         case actualScore = "actual_score"
         case scoreUpperBound = "score_upper_bound"

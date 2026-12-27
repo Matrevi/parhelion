@@ -591,7 +591,7 @@ class SchedulerEngine:
         )
         return candidates
 
-    def build_submit_queue_view(self, limit_history: int = 25, *, quota: QuotaStatus | None = None) -> list[dict[str, Any]]:
+    def build_submit_queue_view(self, limit_history: int = 80, *, quota: QuotaStatus | None = None) -> list[dict[str, Any]]:
         """Build unified `submit_queue` items with canonical `status_tag` and gate telemetry."""
         results = self.workspace / "results"
         q_rows = _read_jsonl(results / "submit-queue.jsonl")
@@ -843,9 +843,15 @@ class SchedulerEngine:
             prev_b = board_tracker.get(t, 0.0)
             sc = receipts.official_score(rec)
 
+            meta_t = self.estimator.problems_meta.get(t) or {}
+            is_best_mode = str(meta_t.get("board_mode") or meta_t.get("ranking_submission_mode") or "").strip().lower() == "best"
+
             if idx_o < start_hist_idx:
                 if st not in ("rejected", "skipped", "duplicate"):
-                    board_tracker[t] = sc if (st == "Pass" and sc is not None and sc > 0.0) else 0.0
+                    if st == "Pass" and sc is not None and sc > 0.0:
+                        board_tracker[t] = max(prev_b, sc) if is_best_mode else sc
+                    elif not is_best_mode:
+                        board_tracker[t] = 0.0
                 continue
 
             ts = _parse_iso(rec.get("submitted_at") or rec.get("finished_at") or rec.get("queued_at"))
@@ -891,8 +897,13 @@ class SchedulerEngine:
                     reason = str(rec.get("detail") or rec.get("note") or st)[:160]
             elif st != "Pass" or sc is None or sc <= 0.0:
                 tag = "ZEROED_ERR"
-                reason = f"Online {st} — board score zeroed (was {prev_b:.2f})"
-                board_tracker[t] = 0.0
+                reason = (
+                    f"Online {st} — board kept at {prev_b:.2f}"
+                    if is_best_mode and prev_b > 0.0
+                    else f"Online {st} — board score zeroed (was {prev_b:.2f})"
+                )
+                if not is_best_mode:
+                    board_tracker[t] = 0.0
             else:
                 actual_delta = round(sc - prev_b, 2)
                 if sc >= prev_b:
@@ -901,7 +912,7 @@ class SchedulerEngine:
                 else:
                     tag = "PASS_DOWN"
                     reason = f"Online Pass {sc:.2f} ({actual_delta:+.2f} regression/jitter vs prior {prev_b:.2f})"
-                board_tracker[t] = sc
+                board_tracker[t] = max(prev_b, sc) if is_best_mode else sc
 
             hist_items.append({
                 "queue_state": "COMPLETED",
@@ -929,7 +940,7 @@ class SchedulerEngine:
         pending_cache.flush()
         return items + hist_items
 
-    def status(self, offline: bool = False, limit_history: int = 25) -> dict[str, Any]:
+    def status(self, offline: bool = False, limit_history: int = 80) -> dict[str, Any]:
         """Full unified JSON state for `OpsSupervisor.app` and `opsb status`."""
         if not getattr(self, "_models_fresh", False) or _queue_model_evidence(self.workspace / "results") != getattr(self, "_queue_model_sig", None):
             self.refresh_models()
@@ -1975,7 +1986,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_st = sub.add_parser("status", parents=[common], help="Output full unified JSON state")
     p_st.add_argument("--offline", action="store_true", help="Skip live SSH probe of NPU server")
-    p_st.add_argument("--limit-history", type=int, default=25, help="Max historical outcomes to include")
+    p_st.add_argument("--limit-history", type=int, default=80, help="Max historical outcomes to include")
 
     p_ev = sub.add_parser("evaluate", parents=[common], help="Evaluate 4-stage gate & estimator for a SHA")
     p_ev.add_argument("--title", required=True, help="Operator problem title")

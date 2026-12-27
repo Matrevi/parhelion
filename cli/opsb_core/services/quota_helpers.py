@@ -98,6 +98,8 @@ def build_inflight_queue_items(
                 "elapsed_sec": int(act.get("elapsed_sec") or 0),
                 "current_score": cur_sc,
                 "prior_score": cur_sc,
+                "best_score": round(float(p_obj.get("best_score") or 0.0), 2),
+                "best_estimated_rank": p_obj.get("best_estimated_rank"),
                 "estimated_score": est_sc,
                 "actual_score": None,
                 "delta_score": None,

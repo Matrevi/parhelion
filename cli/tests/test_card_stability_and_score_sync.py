@@ -576,3 +576,126 @@ def test_cold_etag_stable_across_periodic_timer_ticks(iso_env: Path, tmp_path: P
         etag2 = ent.cold_etag
         assert etag1 == etag2
 
+
+def test_rank_tiers_equiv_best_and_completed_estimated_score_backfill(iso_env: Path, tmp_path: Path) -> None:
+    from opsb_core.services.board_refresh_service import (
+        estimate_rank_for_score,
+        extract_frontier_scores,
+        extract_frontier_tiers,
+    )
+
+    # 1. Rank-tier & frontier-score extraction covers Top 1, 3, 5, 10, 30, 50 and handles shorter boards gracefully
+    rows_60 = [{"rank": i + 1, "score": round(95.0 - i * 0.5, 2)} for i in range(60)]
+    tiers_60 = extract_frontier_tiers(rows_60)
+    scores_60 = extract_frontier_scores(rows_60)
+    assert tiers_60 == [
+        {"rank": 1, "score": 95.0},
+        {"rank": 3, "score": 94.0},
+        {"rank": 5, "score": 93.0},
+        {"rank": 10, "score": 90.5},
+        {"rank": 30, "score": 80.5},
+        {"rank": 50, "score": 70.5},
+    ]
+    assert len(scores_60) == 60
+    assert extract_frontier_tiers(rows_60[:7]) == [
+        {"rank": 1, "score": 95.0},
+        {"rank": 3, "score": 94.0},
+        {"rank": 5, "score": 93.0},
+    ]
+    # Exact top-N insertion rank lookup + below-top-N extrapolation
+    assert estimate_rank_for_score(95.0, frontier_scores=scores_60, rank_tiers=tiers_60, total_teams=200) == 1
+    assert estimate_rank_for_score(84.4, frontier_scores=scores_60, rank_tiers=tiers_60, total_teams=200) == 23
+    assert estimate_rank_for_score(50.0, frontier_scores=scores_60, rank_tiers=tiers_60, total_teams=200) > 60
+    assert estimate_rank_for_score(85.5, rank_tiers=tiers_60, total_teams=200) == 20
+
+    # 2. Best-mode board preserves prior_score across inferior Pass and WA; live frontier_tiers + best_score + best_estimated_rank + completed estimated_score merge cleanly
+    ws = _make_ws(tmp_path, iso_env)
+    (ws / "results" / "ConcatD").mkdir(parents=True, exist_ok=True)
+    (ws / "results" / "ConcatD" / ".judge-rule.json").write_text(
+        json.dumps({"ranking_submission_mode": "best"}),
+        encoding="utf-8",
+    )
+    (ws / "results" / "scoring-evidence" / "live-board-tbest.json").write_text(
+        json.dumps({
+            "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "problems": {
+                "ConcatD": {
+                    "listed": True,
+                    "problem_id": "p-concat",
+                    "ranking_total": 120,
+                    "board_submission_id": "sid-1",
+                    "tbest": [1.0] * 5,
+                    "frontier_top1": 95.0,
+                    "frontier_top5": 93.0,
+                    "frontier_tiers": tiers_60,
+                    "frontier_scores": scores_60,
+                    "our_score": 84.4,
+                    "our_rank": 23,
+                    "our_status": "Pass",
+                    "our_public_times_us": [1.2] * 5,
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    sha1 = "1111111111111111111111111111111111111111"
+    sha2 = "2222222222222222222222222222222222222222"
+    sha3 = "3333333333333333333333333333333333333333"
+    (ws / "results" / "submit-queue-outcome.jsonl").write_text(
+        "\n".join([
+            json.dumps({
+                "title": "ConcatD", "sha": sha1, "status": "Pass", "score": 84.4, "official_score": 84.4,
+                "submission_id": "sid-1", "submitted_at": "2026-12-27T18:00:00+00:00",
+                "finished_at": "2026-12-27T18:02:00+00:00", "note": "best",
+            }),
+            json.dumps({
+                "title": "ConcatD", "sha": sha2, "status": "Wrong Answer", "score": None,
+                "submission_id": "sid-2", "submitted_at": "2026-12-27T18:10:00+00:00",
+                "finished_at": "2026-12-27T18:12:00+00:00", "note": "wa",
+            }),
+            json.dumps({
+                "title": "ConcatD", "sha": sha3, "status": "Pass", "score": 79.0, "official_score": 79.0,
+                "submission_id": "sid-3", "submitted_at": "2026-12-27T18:20:00+00:00",
+                "finished_at": "2026-12-27T18:22:00+00:00", "note": "lower pass",
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    cfg = ConfigRepository.load()
+    snap = compute_workspace_snapshot(ws, cfg)
+    concat_prob = next(p for p in snap["problems"] if p["title"] == "ConcatD")
+    assert concat_prob["leader_score"] == 95.0
+    assert concat_prob["rank_tiers"] == tiers_60
+    assert concat_prob["best_estimated_rank"] == 23
+
+    completed = {it["short_sha"]: it for it in snap["submission_queue"] if it["kind"] == "completed"}
+    # On a best-mode board, WA between sha1 and sha3 does NOT zero sha3's prior_score!
+    assert completed[sha3[:7]]["prior_score"] == 84.4
+    assert completed[sha3[:7]]["best_score"] == concat_prob["best_score"]
+    assert completed[sha3[:7]]["best_estimated_rank"] == 23
+    assert completed[sha3[:7]]["estimated_score"] is None
+
+    # Bridge enrichment backfills historical estimated_score for completed items
+    merge_bridge_enrichment(
+        snap,
+        {
+            "quota": {"daily_limit": 50, "used_today": 3},
+            "config": {"noise_floor_pts": 2.0, "daily_limit": 50},
+            "submit_queue": [
+                {
+                    "queue_state": "COMPLETED",
+                    "title": "ConcatD",
+                    "sha": sha3,
+                    "submitted_at": "2026-12-27T18:20:00+00:00",
+                    "estimated_score": 85.15,
+                }
+            ],
+            "unsubmitted_candidates": [],
+        },
+    )
+    completed_after = {it["short_sha"]: it for it in snap["submission_queue"] if it["kind"] == "completed"}
+    assert completed_after[sha3[:7]]["estimated_score"] == 85.15
+    assert completed_after[sha3[:7]]["best_score"] == concat_prob["best_score"]
+
+

@@ -14,6 +14,10 @@ struct CompletedSubmissionCardView: View {
 
     var body: some View {
         let beforeScore = item.priorScore ?? 0.0
+        let problem = store.snapshot?.problems.first(where: { $0.title == item.title })
+        let equivBest = item.bestScore ?? problem?.bestScore
+        let equivBestRank = item.bestEstimatedRank ?? problem?.bestEstimatedRank
+        let rankTiers = problem?.rankTiers ?? []
         let passed = item.rawStatus == "Pass"
         let progressing = item.badge == "JUDGING" || item.badge == "SYNCING SCORE"
         let progressLabel = item.badge == "JUDGING" ? lang.tr("判分中", "Judging") : lang.tr("同步分数中", "Syncing score")
@@ -22,31 +26,51 @@ struct CompletedSubmissionCardView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 7) {
                     DifficultyBadge(difficulty: item.difficulty)
-                    Text(item.title).font(.system(size: 13, weight: .bold))
-                    Text(item.shortSha.isEmpty ? String((item.submissionId ?? "").suffix(8)) : item.shortSha).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(item.title)
+                        .font(.system(size: 13, weight: .bold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(item.shortSha.isEmpty ? String((item.submissionId ?? "").suffix(8)) : item.shortSha)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                     Text("· \(Formatters.shortTimestamp(item.finishedAt ?? item.queuedAt))")
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
-                    Spacer()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 4)
+                    if passed && !progressing, let actual = item.actualScore, actual > 0, !rankTiers.isEmpty {
+                        RankTierBadgeView(
+                            problemTitle: item.title,
+                            score: actual,
+                            tiers: rankTiers,
+                            totalTeams: problem?.totalTeams,
+                            lang: lang
+                        )
+                    }
                     if let btd = item.breakthroughDelta, btd >= store.breakthroughThreshold {
                         SemanticPill(
                             text: String(format: "%@ %+.2f", lang.tr("突破", "BREAKTHROUGH"), btd),
                             icon: "flame.fill",
                             compact: true
                         )
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                     if progressing {
                         HStack(spacing: 5) {
                             ProgressView().controlSize(.small)
                             Text(progressLabel).font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                         .accessibilityElement(children: .combine)
                     } else {
                         SemanticPill(text: readableHistoryBadge())
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     QueueScoreCell(title: lang.tr("提交前分数", "Before"), main: String(format: "%.2f", beforeScore), delta: nil, mainColor: .secondary)
                     QueueArrowSeparator()
                     QueueScoreCell(title: lang.tr("预计得分", "Estimated"), main: item.estimatedScore.map { String(format: "~%.2f", $0) } ?? "—", delta: nil, mainColor: .blue)
@@ -55,6 +79,18 @@ struct CompletedSubmissionCardView: View {
                                    main: progressing ? progressLabel : resultText,
                                    delta: item.actualScore == nil ? nil : item.deltaScore,
                                    mainColor: progressing ? .accentColor : (passed ? .primary : .red))
+                    Divider()
+                        .frame(height: 24)
+                        .padding(.horizontal, 2)
+                    QueueScoreCell(
+                        title: lang.tr("同代最高分", "Equiv Best"),
+                        main: (equivBest ?? 0) > 0 ? String(format: "%.2f", equivBest!) : "—",
+                        delta: nil,
+                        mainColor: Color(red: 0.48, green: 0.32, blue: 0.88),
+                        suffixText: equivBestRank.map { "~#\($0)" },
+                        suffixColor: Color(red: 0.48, green: 0.32, blue: 0.88).opacity(0.78)
+                    )
+                    .help(equivBestTooltip(problem: problem, equivBest: equivBest, equivBestRank: equivBestRank, actual: item.actualScore))
                 }
                 .padding(.vertical, 6)
                 .padding(.horizontal, 10)
@@ -103,6 +139,33 @@ struct CompletedSubmissionCardView: View {
                 }
             }
         }
+    }
+
+    private func equivBestTooltip(problem: ProblemItem?, equivBest: Double?, equivBestRank: Int?, actual: Double?) -> String {
+        guard let best = equivBest, best > 0 else {
+            return lang.tr("暂无同代最高分记录", "No contemporary best score yet")
+        }
+        var parts: [String] = [
+            lang.tr(String(format: "同代最高分 %.2f", best), String(format: "Contemporary Equiv Best %.2f", best))
+        ]
+        if let rk = equivBestRank {
+            if let total = problem?.totalTeams, total > 0 {
+                parts.append(lang.tr("排行榜估计排名 ~#\(rk) / \(total)", "Estimated rank ~#\(rk) / \(total)"))
+            } else {
+                parts.append(lang.tr("排行榜估计排名 ~#\(rk)", "Estimated rank ~#\(rk)"))
+            }
+        }
+        if let sha = problem?.bestSha, !sha.isEmpty {
+            parts.append(String(sha.prefix(7)))
+        }
+        if let raw = problem?.rawBestScore, raw > 0 {
+            parts.append(lang.tr(String(format: "原始峰值 %.2f", raw), String(format: "Raw peak %.2f", raw)))
+        }
+        if let sc = actual {
+            let diff = sc - best
+            parts.append(lang.tr(String(format: "本次相对同代最优 %+.2f", diff), String(format: "vs Equiv Best %+.2f", diff)))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var resultText: String {

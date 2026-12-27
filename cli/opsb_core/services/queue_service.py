@@ -13,7 +13,7 @@ from ..config import (DEFAULT_CONFIG, DEFAULT_DIFFICULTIES, SUPERVISOR_ROOT, ens
 from ..device_env import device_text
 from .breakthrough_service import index_experience_by_commit
 from .contest_service import build_problem_models, displayed_score_bound, index_submission_history, latest_score_evidence, resolve_workspace_meta
-from . import failure_text, gate_view
+from . import failure_text, gate_view, judge_rules
 from .judge_score_fetch import NON_TERMINAL_JUDGE_STATUSES, TERMINAL_JUDGE_STATUSES, receipts_module
 from .judge_sync import compute_synchronized_pipeline
 from .quota_helpers import build_inflight_queue_items, compute_effective_closing_reserve
@@ -127,6 +127,10 @@ def compute_workspace_snapshot(workspace: Path, cfg: dict[str, Any]) -> dict[str
     hist_idx = index_submission_history(workspace)
     problems_out, contest_summary = build_problem_models(workspace, meta, hist_idx, noise_floor, cb_limit)
     prob_map = {p["title"]: p for p in problems_out}
+    try:
+        board_modes = judge_rules.board_modes(workspace)
+    except Exception:
+        board_modes = {}
 
     results_dir = workspace / "results"
     queue_lock_held = _probe_queue_lock(results_dir / ".submit-queue.lock")
@@ -262,6 +266,8 @@ def compute_workspace_snapshot(workspace: Path, cfg: dict[str, Any]) -> dict[str
                         "raw_status": "advisory_restore",
                         "current_score": 0.0,
                         "prior_score": 0.0,
+                        "best_score": round(float(p_obj.get("best_score") or 0.0), 2),
+                        "best_estimated_rank": p_obj.get("best_estimated_rank"),
                         "estimated_score": est,
                         "actual_score": None,
                         "delta_score": None,
@@ -335,7 +341,10 @@ def compute_workspace_snapshot(workspace: Path, cfg: dict[str, Any]) -> dict[str
                 last_pass_score[t] = actual
                 last_pass_sha[t] = sha[:7]
                 peak_pass_score[t] = max(peak_p, actual)
-                prior_board[t] = actual
+                if board_modes.get(t) == "best":
+                    prior_board[t] = max(prior_board.get(t, 0.0), actual)
+                else:
+                    prior_board[t] = actual
         elif st == "skipped":
             badge = "SKIPPED"
         elif st == "sync_error":
@@ -345,7 +354,7 @@ def compute_workspace_snapshot(workspace: Path, cfg: dict[str, Any]) -> dict[str
             actual = delta = None
         else:
             badge = "REJECTED"
-            if st in ("Wrong Answer", "Time Limit Exceeded", "Runtime Error", "Compile Error"):
+            if st in ("Wrong Answer", "Time Limit Exceeded", "Runtime Error", "Compile Error") and board_modes.get(t) != "best":
                 prior_board[t] = 0.0
         chron_items.append(
             {
@@ -364,6 +373,8 @@ def compute_workspace_snapshot(workspace: Path, cfg: dict[str, Any]) -> dict[str
                 "raw_status": st,
                 "current_score": cur_sc,
                 "prior_score": round(prior_sc, 2),
+                "best_score": round(float(p_obj.get("best_score") or 0.0), 2),
+                "best_estimated_rank": p_obj.get("best_estimated_rank"),
                 "estimated_score": est,
                 "actual_score": round(actual, 2) if actual is not None else None,
                 "score_source": score_source,
@@ -452,6 +463,8 @@ def compute_workspace_snapshot(workspace: Path, cfg: dict[str, Any]) -> dict[str
                     "raw_status": "queued",
                     "current_score": cur_sc,
                     "prior_score": cur_sc,
+                    "best_score": round(float(p_obj.get("best_score") or 0.0), 2),
+                    "best_estimated_rank": p_obj.get("best_estimated_rank"),
                     "estimated_score": est,
                     "actual_score": None,
                     "delta_score": None,
@@ -476,13 +489,21 @@ def compute_workspace_snapshot(workspace: Path, cfg: dict[str, Any]) -> dict[str
                     continue
             completed_attempts.append((f"done-{idx}-{t}-{sha[:7]}", t, sha, q_at, note, saved_est, out))
 
-    queue_by_claim = {(q.get("title"), q.get("sha"), q.get("queued_at")): q for q in queue_rows}
+    queue_by_claim: dict[tuple[str, str, str], dict[str, Any]] = {}
+    queue_by_claim_short: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for q in queue_rows:
+        qt, qs, qq = str(q.get("title") or ""), str(q.get("sha") or "").lower(), str(q.get("queued_at") or "")
+        queue_by_claim[(qt, qs, qq)] = q
+        if len(qs) >= 7:
+            queue_by_claim_short[(qt, qs[:7], qq)] = q
     for out in outcome_rows:
         sid = out.get("submission_id")
         if not sid or out.get("status") == "duplicate":
             continue
         t, sha = out.get("title", ""), out.get("sha") or ""
-        q = queue_by_claim.get((t, sha, out.get("queued_at")), {})
+        sha_low = sha.lower()
+        oq = str(out.get("queued_at") or "")
+        q = queue_by_claim.get((t, sha_low, oq)) or (queue_by_claim_short.get((t, sha_low[:7], oq)) if len(sha_low) >= 7 else None) or {}
         at = out.get("submitted_at") or out.get("queued_at") or out.get("finished_at") or ""
         completed_attempts.append((f"judge-{sid}", t, sha, at, q.get("note", ""),
                                    out.get("estimated_score", q.get("estimated_score")), out))

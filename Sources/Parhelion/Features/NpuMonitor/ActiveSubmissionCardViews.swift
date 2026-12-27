@@ -305,20 +305,34 @@ struct QueueScoreCell: View {
     let mainColor: Color
     var ucbLabel: String? = nil
     var ucbHighlighted: Bool = false
+    var suffixText: String? = nil
+    var suffixColor: Color = .secondary
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                .lineLimit(1)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(main)
                     .font(.system(size: 13, weight: .bold, design: .monospaced))
                     .foregroundStyle(mainColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
                 if let d = delta {
                     Text(String(format: "(%+.2f)", d))
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundStyle(d >= 0 ? Color(red: 0.10, green: 0.72, blue: 0.42) : .orange)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
+                if let suffixText, !suffixText.isEmpty {
+                    Text(suffixText)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(suffixColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
                 if let ucbLabel {
                     let accent: Color = ucbHighlighted ? .orange : .indigo

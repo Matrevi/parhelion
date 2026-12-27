@@ -32,6 +32,93 @@ DEFAULT_STALE_HOURS = 24.0
 DEFAULT_SCORE_DRIFT_PTS = 0.5
 ATTEMPT_THROTTLE_SEC = 300.0
 REQUEST_TIMEOUT_SEC = 10.0
+RANK_TIER_CUTOFFS = (1, 3, 5, 10, 30, 50)
+
+
+def extract_frontier_tiers(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Extract sorted rank-tier cutoff scores (Top 1/3/5/10/30/50) from ranking page-1 rows."""
+    tiers: list[dict[str, Any]] = []
+    for rank_k in RANK_TIER_CUTOFFS:
+        if rank_k <= len(rows) and isinstance(rows[rank_k - 1], dict):
+            raw_sc = rows[rank_k - 1].get("score")
+            if isinstance(raw_sc, (int, float)) and not isinstance(raw_sc, bool):
+                tiers.append({"rank": rank_k, "score": round(float(raw_sc), 2)})
+    return tiers
+
+
+def extract_frontier_scores(rows: list[dict[str, Any]], limit: int = 100) -> list[float]:
+    """Extract ordered top-N leaderboard scores (rank 1..N) for accurate rank lookup."""
+    scores: list[float] = []
+    for row in rows[:limit]:
+        if isinstance(row, dict):
+            raw_sc = row.get("score")
+            if isinstance(raw_sc, (int, float)) and not isinstance(raw_sc, bool):
+                scores.append(round(float(raw_sc), 2))
+    return scores
+
+
+def estimate_rank_for_score(
+    score: float,
+    *,
+    frontier_scores: list[float] | None = None,
+    rank_tiers: list[dict[str, Any]] | None = None,
+    total_teams: int | None = None,
+    our_score: float | None = None,
+    our_rank: int | None = None,
+) -> int | None:
+    """Estimate leaderboard rank for `score` from top-N leaderboard scores / rank-tier cutoffs."""
+    if not isinstance(score, (int, float)) or isinstance(score, bool) or score <= 0.0:
+        return None
+    target = float(score)
+    total = int(total_teams) if isinstance(total_teams, int) and total_teams > 0 else None
+
+    # 1. Exact insertion rank inside cached top-N leaderboard rows (e.g. top 100 from page 1)
+    clean_scores = [
+        float(s) for s in (frontier_scores or [])
+        if isinstance(s, (int, float)) and not isinstance(s, bool)
+    ]
+    if clean_scores:
+        if target + 0.005 >= clean_scores[-1]:
+            higher = sum(1 for s in clean_scores if s > target + 0.005)
+            return higher + 1
+        # Below top-N: if target matches our live board score, use our exact live rank
+        if (isinstance(our_rank, int) and our_rank > 0
+                and isinstance(our_score, (int, float)) and abs(target - float(our_score)) <= 0.05):
+            return our_rank
+
+    # 2. Piecewise-linear interpolation across known (rank, score) anchors
+    anchors: dict[int, float] = {}
+    if clean_scores:
+        anchors[1] = clean_scores[0]
+        anchors[len(clean_scores)] = clean_scores[-1]
+    for tier in (rank_tiers or []):
+        if isinstance(tier, dict) and isinstance(tier.get("rank"), int) and isinstance(tier.get("score"), (int, float)):
+            rk = int(tier["rank"])
+            if rk > 0:
+                anchors.setdefault(rk, float(tier["score"]))
+    if isinstance(our_rank, int) and our_rank > 0 and isinstance(our_score, (int, float)) and float(our_score) > 0:
+        anchors.setdefault(our_rank, float(our_score))
+    if not anchors:
+        return None
+
+    pts = sorted(anchors.items(), key=lambda kv: kv[0])
+    # Match or beat best known rank
+    if target + 0.005 >= pts[0][1]:
+        return pts[0][0]
+    for (r1, s1), (r2, s2) in zip(pts, pts[1:]):
+        if target + 0.005 >= s2:
+            if s1 <= s2:
+                return r2
+            frac = max(0.0, min(1.0, (s1 - target) / (s1 - s2)))
+            return max(r1, min(r2, int(round(r1 + frac * (r2 - r1)))))
+
+    # Below lowest anchor: extrapolate toward total_teams (score -> 0)
+    last_r, last_s = pts[-1]
+    if total and total > last_r and last_s > 0:
+        frac = max(0.0, min(1.0, (last_s - target) / last_s))
+        est = int(round(last_r + frac * (total - last_r)))
+        return max(last_r + 1, min(total, est))
+    return last_r + 1
 
 _bg_lock = threading.Lock()
 _bg_running: set[Path] = set()
@@ -428,6 +515,8 @@ def refresh_board_and_recalibrate(
                 total_cases = None
                 frontier_top1: float | None = None
                 frontier_top5: float | None = None
+                frontier_tiers: list[dict[str, Any]] = []
+                frontier_scores: list[float] = []
                 our_row: dict[str, Any] | None = None
                 tc_ids: list[str] = []
 
@@ -445,6 +534,8 @@ def refresh_board_and_recalibrate(
                         if rows1:
                             frontier_top1 = round(float(rows1[0].get("score") or 0.0), 2)
                             frontier_top5 = round(float(rows1[min(4, len(rows1) - 1)].get("score") or 0.0), 2)
+                            frontier_tiers = extract_frontier_tiers(rows1)
+                            frontier_scores = extract_frontier_scores(rows1, limit=100)
                     rows = d.get("rows") or []
                     for r in rows:
                         if not isinstance(r, dict):
@@ -543,6 +634,8 @@ def refresh_board_and_recalibrate(
                     "total_testcase_count": total_cases,
                     "frontier_top1": frontier_top1,
                     "frontier_top5": frontier_top5,
+                    "frontier_tiers": frontier_tiers,
+                    "frontier_scores": frontier_scores,
                     "our_score": our_row.get("score") if our_row else None,
                     "our_rank": our_row.get("rank") if our_row else None,
                     "our_status": our_row.get("status") if our_row else None,

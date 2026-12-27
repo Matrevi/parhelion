@@ -129,15 +129,18 @@ def resolve_workspace_meta(workspace: Path) -> dict[str, Any]:
 
 
 def load_slim_boards(board_path: Path) -> dict[str, Any]:
-    """Cache only top-1 row + 50 testcase tbest entries keyed by file mtime (<0.5ms hit)."""
+    """Cache top-1 row, rank-tier cutoffs, and 50 testcase tbest entries keyed by file mtime (<0.5ms hit)."""
     if not board_path.is_file():
         return {}
+    from .board_refresh_service import extract_frontier_scores, extract_frontier_tiers
+
     cache_path = CACHE_DIR / ".board_slim_cache.json"
     try:
         mtime = board_path.stat().st_mtime_ns
         if cache_path.is_file():
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if cached.get("path") == str(board_path) and cached.get("mtime") == mtime and isinstance(cached.get("boards"), dict):
+            if (cached.get("version") == 3 and cached.get("path") == str(board_path)
+                    and cached.get("mtime") == mtime and isinstance(cached.get("boards"), dict)):
                 return cached["boards"]
     except Exception:
         mtime = 0
@@ -151,12 +154,14 @@ def load_slim_boards(board_path: Path) -> dict[str, Any]:
             "meta": b.get("meta") or {"total": len(rows)},
             "testcases": b.get("testcases") or [],
             "rows": [rows[0]] if rows else [],
+            "rank_tiers": extract_frontier_tiers(rows),
+            "frontier_scores": extract_frontier_scores(rows, limit=100),
         }
     try:
         CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
-            tmp.write_text(json.dumps({"path": str(board_path), "mtime": mtime, "boards": slim}, separators=(",", ":")), encoding="utf-8")
+            tmp.write_text(json.dumps({"version": 3, "path": str(board_path), "mtime": mtime, "boards": slim}, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp, cache_path)
         finally:
             tmp.unlink(missing_ok=True)
@@ -352,7 +357,7 @@ def build_problem_models(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     results_dir = workspace / "results"
     boards = load_slim_boards(results_dir / "scoring-evidence" / "board-summary.json")
-    from .board_refresh_service import current_board
+    from .board_refresh_service import current_board, estimate_rank_for_score
     snapshot, live_boards, scope = current_board(workspace, {p["title"]: p for p in meta["problems"]})
     estimator = None
     try:
@@ -472,9 +477,45 @@ def build_problem_models(
         b_rows = b_info.get("rows") or []
         total_teams = live.get("ranking_total") or (b_info.get("meta") or {}).get("total") or len(b_rows) or None
         ldr = b_rows[0] if b_rows else {}
-        leader_score = float(ldr.get("score") or 0.0)
+        live_top1 = live.get("frontier_top1")
+        leader_score = (
+            float(live_top1)
+            if isinstance(live_top1, (int, float)) and not isinstance(live_top1, bool) and float(live_top1) > 0
+            else float(ldr.get("score") or 0.0)
+        )
         leader_nick = ldr.get("nickname") or ""
         leader_times = [float(x) for x in (ldr.get("times") or []) if x is not None]
+
+        # Live rank-tier cutoffs (#1, Top 3, Top 5, Top 10, Top 30, Top 50)
+        raw_tiers = live.get("frontier_tiers")
+        rank_tiers: list[dict[str, Any]] = []
+        if isinstance(raw_tiers, list) and raw_tiers:
+            for tier in raw_tiers:
+                if isinstance(tier, dict) and isinstance(tier.get("rank"), int) and isinstance(tier.get("score"), (int, float)):
+                    rank_tiers.append({"rank": int(tier["rank"]), "score": round(float(tier["score"]), 2)})
+            rank_tiers.sort(key=lambda t: t["rank"])
+        elif live:
+            for rk, key in ((1, "frontier_top1"), (5, "frontier_top5")):
+                val = live.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > 0:
+                    rank_tiers.append({"rank": rk, "score": round(float(val), 2)})
+        elif isinstance(b_info.get("rank_tiers"), list):
+            for tier in b_info["rank_tiers"]:
+                if isinstance(tier, dict) and isinstance(tier.get("rank"), int) and isinstance(tier.get("score"), (int, float)):
+                    rank_tiers.append({"rank": int(tier["rank"]), "score": round(float(tier["score"]), 2)})
+            rank_tiers.sort(key=lambda t: t["rank"])
+
+        frontier_scores = live.get("frontier_scores") if isinstance(live.get("frontier_scores"), list) else (
+            None if live else b_info.get("frontier_scores")
+        )
+        best_estimated_rank = estimate_rank_for_score(
+            best_score,
+            frontier_scores=frontier_scores,
+            rank_tiers=rank_tiers,
+            total_teams=total_teams if isinstance(total_teams, int) else None,
+            our_score=cur_score if cur_score > 0 else None,
+            our_rank=rank if isinstance(rank, int) else None,
+        )
 
         pub_tbest, pub_ratios = [], []
         for idx in range(len(tcs_raw)):
@@ -587,6 +628,7 @@ def build_problem_models(
                 "board_score": live.get("our_score") if listed is not None else snap_row.get("score"),
                 "weighted_score": round(diff * cur_score, 2),
                 "best_score": round(best_score, 2),
+                "best_estimated_rank": best_estimated_rank,
                 "raw_best_score": round(raw_peak_sc, 2),
                 "raw_best_at": raw_peak_at,
                 "tbest_decay_gamma": round(gamma_p, 4),
@@ -594,6 +636,7 @@ def build_problem_models(
                 "best_sha": hist_best_sha,
                 "leader_score": round(leader_score, 2),
                 "leader_nickname": leader_nick,
+                "rank_tiers": rank_tiers,
                 "public_mean_us": round(sum(ours_pub) / len(ours_pub), 2) if ours_pub else None,
                 "tbest_mean_us": round(sum(pub_tbest) / len(pub_tbest), 2) if pub_tbest else None,
                 "public_pts": public_pts,

@@ -193,14 +193,35 @@ def merge_bridge_enrichment(payload: dict[str, Any], bridge: dict[str, Any]) -> 
 
     est_by_pair: dict[tuple[str, str], float] = {}
     sq_meta_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    hist_est_exact: dict[tuple[str, str, str], float] = {}
+    hist_est_queued: dict[tuple[str, str, str], float] = {}
+    hist_est_pair: dict[tuple[str, str], float] = {}
+    hist_est_short: dict[tuple[str, str], float] = {}
     for sq in bridge.get("submit_queue") or []:
         if sq.get("title") and sq.get("sha"):
-            if sq.get("estimated_score") is not None:
-                est_by_pair[(sq["title"], sq["sha"])] = round(float(sq["estimated_score"]), 2)
-            sq_meta_by_pair[(sq["title"], sq["sha"])] = sq
+            sq_t, sq_sha = str(sq["title"]), str(sq["sha"])
+            sq_low = sq_sha.lower()
+            sq_est = round(float(sq["estimated_score"]), 2) if sq.get("estimated_score") is not None else None
+            if sq.get("queue_state") == "COMPLETED":
+                if sq_est is not None:
+                    sub_at = str(sq.get("submitted_at") or "")
+                    q_at = str(sq.get("queued_at") or "")
+                    if sub_at:
+                        hist_est_exact[(sq_t, sq_low, sub_at)] = sq_est
+                    if q_at:
+                        hist_est_queued[(sq_t, sq_low, q_at)] = sq_est
+                    hist_est_pair.setdefault((sq_t, sq_low), sq_est)
+                    if len(sq_low) >= 7:
+                        hist_est_short.setdefault((sq_t, sq_low[:7]), sq_est)
+            else:
+                if sq_est is not None:
+                    est_by_pair[(sq_t, sq_sha)] = sq_est
+                sq_meta_by_pair[(sq_t, sq_sha)] = sq
 
     existing = {(it["title"], it["sha"]) for it in payload["submission_queue"]}
     prob_diff = {p["title"]: p["difficulty"] for p in payload["problems"]}
+    prob_best = {p["title"]: round(float(p.get("best_score") or 0.0), 2) for p in payload["problems"]}
+    prob_best_rank = {p["title"]: p.get("best_estimated_rank") for p in payload["problems"]}
 
     pipeline = sched.get("pipeline") or {}
     inflight_title = pipeline.get("active_title")
@@ -330,6 +351,8 @@ def merge_bridge_enrichment(payload: dict[str, Any], bridge: dict[str, Any]) -> 
                     "raw_status": "validated_candidate",
                     "current_score": cur_sc,
                     "prior_score": cur_sc,
+                    "best_score": prob_best.get(t, round(float(est_obj.get("contemporary_best_score") or 0.0), 2)),
+                    "best_estimated_rank": prob_best_rank.get(t),
                     "estimated_score": est_sc,
                     "actual_score": None,
                     "delta_score": None,
@@ -346,7 +369,26 @@ def merge_bridge_enrichment(payload: dict[str, Any], bridge: dict[str, Any]) -> 
             )
 
     for item in payload["submission_queue"]:
-        if item["kind"] not in ("completed", "inflight"):
+        if item.get("best_score") is None and item.get("title") in prob_best:
+            item["best_score"] = prob_best[item["title"]]
+        if item.get("best_estimated_rank") is None and item.get("title") in prob_best_rank:
+            item["best_estimated_rank"] = prob_best_rank[item["title"]]
+        if item["kind"] == "completed":
+            if item.get("estimated_score") is None and item.get("title") and item.get("sha"):
+                it_t = str(item["title"])
+                it_low = str(item["sha"]).lower()
+                it_q = str(item.get("queued_at") or "")
+                it_f = str(item.get("finished_at") or "")
+                h_est = (
+                    hist_est_exact.get((it_t, it_low, it_q))
+                    or hist_est_exact.get((it_t, it_low, it_f))
+                    or hist_est_queued.get((it_t, it_low, it_q))
+                    or hist_est_pair.get((it_t, it_low))
+                    or (hist_est_short.get((it_t, it_low[:7])) if len(it_low) >= 7 else None)
+                )
+                if h_est is not None:
+                    item["estimated_score"] = h_est
+        elif item["kind"] != "inflight":
             pair = (item["title"], item["sha"])
             if pair in est_by_pair:
                 item["estimated_score"] = est_by_pair[pair]

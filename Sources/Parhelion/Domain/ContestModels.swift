@@ -101,6 +101,11 @@ struct CaseRunSummary: Codable, Hashable {
     let report: String?
 }
 
+struct RankTierCutoff: Codable, Hashable {
+    let rank: Int
+    let score: Double
+}
+
 struct ProblemItem: Codable, Identifiable, Hashable {
     var id: String { title }
     let title: String
@@ -158,6 +163,7 @@ struct ProblemItem: Codable, Identifiable, Hashable {
     }
     let weightedScore: Double
     let bestScore: Double
+    var bestEstimatedRank: Int? = nil
     let rawBestScore: Double?
     let rawBestAt: String?
     let tbestDecayGamma: Double?
@@ -165,6 +171,7 @@ struct ProblemItem: Codable, Identifiable, Hashable {
     let bestSha: String
     let leaderScore: Double
     let leaderNickname: String
+    var rankTiers: [RankTierCutoff]? = nil
     let publicMeanUs: Double?
     let tbestMeanUs: Double?
     let publicPts: Double
@@ -203,6 +210,7 @@ struct ProblemItem: Codable, Identifiable, Hashable {
         case boardListed = "board_listed", boardScore = "board_score"
         case weightedScore = "weighted_score"
         case bestScore = "best_score"
+        case bestEstimatedRank = "best_estimated_rank"
         case rawBestScore = "raw_best_score"
         case rawBestAt = "raw_best_at"
         case tbestDecayGamma = "tbest_decay_gamma"
@@ -210,6 +218,7 @@ struct ProblemItem: Codable, Identifiable, Hashable {
         case bestSha = "best_sha"
         case leaderScore = "leader_score"
         case leaderNickname = "leader_nickname"
+        case rankTiers = "rank_tiers"
         case publicMeanUs = "public_mean_us"
         case tbestMeanUs = "tbest_mean_us"
         case publicPts = "public_pts"
