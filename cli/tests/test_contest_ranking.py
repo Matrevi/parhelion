@@ -216,3 +216,51 @@ def test_captain_ranking_falls_back_to_contest_signup_status_on_http_422(tmp_pat
     )
     ranking.set_captain(tmp_path, "unsigned")
     assert ranking.team_ranking(tmp_path, force=True)["ranking_state"] == "no_team"
+
+
+def test_board_refresh_team_scoped_jumps_directly_to_deep_page(tmp_path, monkeypatch):
+    cid = "a" * 24
+    (tmp_path / "opsb.workspace.json").write_text(json.dumps({
+        "contest_id": cid,
+        "problems": [{"title": "StridedSliceGrad", "problem_id": "pid-s", "path": "StridedSliceGrad"}],
+    }))
+    ev = tmp_path / "results" / "scoring-evidence"
+    ev.mkdir(parents=True)
+    scope = {"target": ["public", cid, "", "captain", "u1"], "team_id": "tid-1", "team_name": "TeamX"}
+    (ev / "ranking-captain.json").write_text(json.dumps({"contest": ["public", cid], "account_id": "captain", "user_id": "u1"}))
+    (ev / "team-ranking.json").write_text(json.dumps({**scope, "contest_id": cid}))
+    (ev / "live-board-tbest.json").write_text(json.dumps({
+        "scope": scope,
+        "problems": {"StridedSliceGrad": {"listed": True, "our_score": 28.5, "our_rank": 651}},
+    }))
+    (tmp_path / "results" / "score-snapshot.json").write_text(json.dumps({
+        "StridedSliceGrad": {"score": 28.5, "rank": 651, "status": "Pass", "submission_id": "sid-651"},
+    }))
+
+    pages_hit: list[int] = []
+
+    def _fake_get(_base, _cookie, path):
+        if "/ranking?page=" in path:
+            pg = int(path.split("page=")[1].split("&")[0])
+            pages_hit.append(pg)
+            top = round(max(5.0, 95.0 - (pg - 1) * 10.0), 2)
+            bot = round(max(1.0, top - 9.0), 2)
+            rows = [{"user_id": f"o{pg}a", "score": top, "rank": (pg - 1) * 100 + 1},
+                    {"user_id": f"o{pg}b", "score": bot, "rank": pg * 100}]
+            if pg == 7:
+                rows.append({"user_id": "u1", "team": {"_id": "tid-1", "team_name": "TeamX"},
+                             "submission_id": "sid-651", "score": 28.5, "rank": 651, "times": [5.0] * 5})
+            return {"pages": 9, "total": 815, "total_testcase_count": 50,
+                    "testcases": [{"id": f"c{i}", "tbest": 1.0} for i in range(5)], "rows": rows}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(ranking, "captain_session", lambda _t: ("https://judge.invalid", "sid=1"))
+    monkeypatch.setattr(ranking, "refresh_async", lambda _ws: None)
+    monkeypatch.setattr(board, "_get_json", _fake_get)
+    res = board.refresh_board_and_recalibrate(tmp_path, force=True, recalibrate=False)
+    assert res["ok"] is True
+    assert res["problems"]["StridedSliceGrad"]["our_score"] == 28.5
+    assert res["problems"]["StridedSliceGrad"]["our_rank"] == 651
+    assert res["problems"]["StridedSliceGrad"]["ranking_total"] == 815
+    assert len(pages_hit) <= 4
+

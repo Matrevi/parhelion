@@ -6,8 +6,10 @@ import fcntl
 import json
 import math
 import os
+import socket
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
@@ -41,6 +43,58 @@ TERMINAL_JUDGE_STATUSES = {
 
 DEFAULT_RANKING_RETRY_DELAYS: tuple[float, ...] = (2.0, 3.0, 4.0, 5.0)
 DEFAULT_MAX_RANKING_PAGES: int = 200
+RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
+
+
+class RankingPageFetchError(RuntimeError):
+    """Structured HTTP/transport failure raised by a ranking page fetcher."""
+
+    def __init__(
+        self,
+        status_code: int | None = None,
+        message: str = "",
+        *,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message or f"ranking page fetch failed (status={status_code})")
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return min(15.0, max(0.5, val))
+
+
+def _retry_info_from_exc(exc: BaseException) -> tuple[bool, int | None, float | None]:
+    if isinstance(exc, RankingPageFetchError):
+        retryable = exc.status_code is None or exc.status_code in RETRYABLE_HTTP_STATUSES
+        return retryable, exc.status_code, exc.retry_after
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(exc.code) if exc.code is not None else None
+        return (code in RETRYABLE_HTTP_STATUSES), code, _parse_retry_after(getattr(exc, "headers", None))
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError)):
+        return True, None, None
+    return False, None, None
+
+
+def _backoff_delay(attempt: int, status_code: int | None, retry_after: float | None) -> float:
+    if retry_after is not None:
+        return min(12.0, max(0.5, retry_after))
+    if status_code == 429:
+        # Judge nginx limit_req uses burst≈5 + leaky refill (~1-2s per slot); avoid rapid 429 storms.
+        return min(10.0, 1.2 * (1.6 ** attempt))
+    return min(8.0, 0.5 * (1.8 ** attempt))
 
 
 def _parse_iso(ts: str | None) -> datetime.datetime | None:
@@ -68,17 +122,31 @@ def atomic_write_json(path: Path, data: Any) -> None:
     os.replace(tmp, path)
 
 
-def fetch_json_with_cookie(base_url: str, cookie: str, path: str, timeout: float = 5.0) -> Any:
-    req = urllib.request.Request(
-        base_url.rstrip("/") + path,
-        headers={
-            "Accept": "application/json",
-            "Cookie": cookie,
-            "User-Agent": "opsb-sync-reconciler/1.0",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+def fetch_json_with_cookie(
+    base_url: str,
+    cookie: str,
+    path: str,
+    timeout: float = 10.0,
+    *,
+    max_retries: int = 4,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Any:
+    url = base_url.rstrip("/") + path
+    headers = {
+        "Accept": "application/json",
+        "Cookie": cookie,
+        "User-Agent": "opsb-sync-reconciler/1.0",
+    }
+    for attempt in range(max(0, int(max_retries)) + 1):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            retryable, status_code, retry_after = _retry_info_from_exc(exc)
+            if not retryable or attempt >= max_retries:
+                raise
+            sleep_fn(_backoff_delay(attempt, status_code, retry_after))
 
 
 def resolve_problem_id(workspace: Path, title: str) -> str | None:
@@ -330,31 +398,258 @@ def extract_public_times(sub_detail: Any, rank_row: Any = None) -> tuple[list[fl
     return pub_times, pub_tbest
 
 
+def estimate_public_score_hint(sub_detail: Any) -> float | None:
+    """Estimate approximate leaderboard score from submission detail for score-guided page jumping."""
+    direct = extract_numeric_score(sub_detail)
+    if direct is not None and direct > 0.0:
+        return round(min(100.0, direct), 2)
+    if not isinstance(sub_detail, dict):
+        return None
+    sub_res = sub_detail.get("result")
+    if not isinstance(sub_res, list):
+        return None
+    pts: list[float] = []
+    ln_1p5 = math.log(1.5)
+    for row in sub_res:
+        if not isinstance(row, dict):
+            continue
+        t_raw, b_raw = row.get("time"), row.get("best_time")
+        if type(t_raw) not in (int, float) or type(b_raw) not in (int, float):
+            continue
+        t_val, b_val = float(t_raw), float(b_raw)
+        if not (math.isfinite(t_val) and math.isfinite(b_val) and t_val > 0.0 and b_val > 0.0):
+            continue
+        ratio = max(1.0, t_val / b_val)
+        pts.append(100.0 / (1.0 + math.log(ratio) / ln_1p5))
+    if not pts:
+        return None
+    return round(max(0.0, min(100.0, math.fsum(pts) / len(pts))), 2)
+
+
+def _is_team_aggregated_row(row: Any) -> bool:
+    """Return True when a ranking row represents a team-aggregated leaderboard entry (1 row per team)."""
+    if not isinstance(row, dict):
+        return False
+    team = row.get("team")
+    return isinstance(team, dict) and bool(team.get("_id") or team.get("team_id") or team.get("team_name"))
+
+
+def _page_score_range(rows: Any) -> tuple[float | None, float | None]:
+    if not isinstance(rows, list) or not rows:
+        return None, None
+    top: float | None = None
+    bottom: float | None = None
+    for row in rows:
+        sc = extract_numeric_score(row)
+        if sc is not None:
+            top = sc
+            break
+    for row in reversed(rows):
+        sc = extract_numeric_score(row)
+        if sc is not None:
+            bottom = sc
+            break
+    return top, bottom
+
+
+def _fetch_page_resilient(
+    fetch_page: Callable[[int], Any],
+    page: int,
+    *,
+    page_retries: int = 3,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Fetch a single ranking page with retry on HTTP 429 / 502-504 / transient network failures."""
+    last_retryable = False
+    for attempt in range(max(0, int(page_retries)) + 1):
+        try:
+            payload = fetch_page(page)
+        except Exception as exc:
+            retryable, status_code, retry_after = _retry_info_from_exc(exc)
+            last_retryable = retryable
+            if not retryable or attempt >= page_retries:
+                return None, last_retryable
+            sleep_fn(_backoff_delay(attempt, status_code, retry_after))
+            continue
+        if isinstance(payload, dict) and ("rows" in payload or "pages" in payload):
+            return payload, False
+        return None, False
+    return None, last_retryable
+
+
+def _scan_ranking_core(
+    fetch_page: Callable[[int], Any],
+    sid: str,
+    *,
+    team_user_ids: set[str] | None = None,
+    team_name: str = "",
+    max_pages: int = DEFAULT_MAX_RANKING_PAGES,
+    score_hint: float | None = None,
+    page_retries: int = 3,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool, bool]:
+    """Full-board ranking scan with score-guided interpolation jump and per-page 429 resilience.
+
+    Returns ``(sid_row, best_team_row, page1_ok, page1_retryable)``.
+    """
+    track_team = team_user_ids is not None
+    uids = team_user_ids or set()
+    limit_pages = max(1, int(max_pages))
+    hint: float | None = None
+    if isinstance(score_hint, (int, float)) and not isinstance(score_hint, bool) and math.isfinite(float(score_hint)):
+        hint = float(score_hint)
+
+    sid_row: dict[str, Any] | None = None
+    sid_page: int | None = None
+    best_team_row: dict[str, Any] | None = None
+    best_team_score = -1.0
+    best_team_page: int | None = None
+
+    def _inspect_rows(page: int, rows: Any) -> None:
+        nonlocal sid_row, sid_page, best_team_row, best_team_score, best_team_page
+        if track_team:
+            cand_team = pick_best_team_ranking_row(rows, uids, team_name=team_name)
+            if cand_team is not None:
+                sc = extract_numeric_score(cand_team)
+                sc_val = sc if sc is not None else 0.0
+                if (best_team_row is None
+                        or sc_val > best_team_score
+                        or (sc_val == best_team_score and (best_team_page is None or page < best_team_page))):
+                    best_team_row = cand_team
+                    best_team_score = sc_val
+                    best_team_page = page
+        if sid_row is None:
+            matched = match_ranking_row_by_sid(rows, sid)
+            if matched is not None:
+                sid_row = matched
+                sid_page = page
+
+    payload1, retryable1 = _fetch_page_resilient(fetch_page, 1, page_retries=page_retries, sleep_fn=sleep_fn)
+    if payload1 is None:
+        return None, None, False, retryable1
+    rows1 = payload1.get("rows") or []
+    _inspect_rows(1, rows1)
+    try:
+        total_pages = min(max(1, int(payload1.get("pages") or 1)), limit_pages)
+    except (TypeError, ValueError):
+        total_pages = 1
+
+    if sid_row is None and total_pages > 1 and rows1:
+        visited: set[int] = {1}
+
+        def _visit(page: int) -> tuple[dict[str, Any] | None, list[Any]]:
+            visited.add(page)
+            payload, _ = _fetch_page_resilient(fetch_page, page, page_retries=page_retries, sleep_fn=sleep_fn)
+            if payload is None:
+                return None, []
+            rows = payload.get("rows") or []
+            _inspect_rows(page, rows)
+            return payload, rows
+
+        if hint is not None and total_pages >= 3:
+            # Phase 1: Score-guided interpolation jump straight to the likely page (2-3 reqs instead of 7-9).
+            lo, hi = 2, total_pages
+            _, p1_bot = _page_score_range(rows1)
+            hi_score = p1_bot
+            lo_score = 0.0
+            anchor: int | None = None
+            while lo <= hi and sid_row is None:
+                if hi_score is not None and hi_score > lo_score:
+                    frac = max(0.0, min(1.0, (hi_score - hint) / (hi_score - lo_score)))
+                    guess = lo + int(round(frac * (hi - lo)))
+                else:
+                    guess = (lo + hi) // 2
+                guess = max(lo, min(hi, guess))
+                if guess in visited:
+                    anchor = guess
+                    break
+                payload, rows = _visit(guess)
+                if sid_row is not None:
+                    break
+                if payload is None or not rows:
+                    anchor = guess
+                    break
+                pg_top, pg_bot = _page_score_range(rows)
+                if pg_top is not None and hint > pg_top + 1e-6:
+                    hi = guess - 1
+                    lo_score = pg_top
+                elif pg_bot is not None and hint < pg_bot - 1e-6:
+                    lo = guess + 1
+                    hi_score = pg_bot
+                else:
+                    anchor = guess
+                    break
+
+            # Phase 2: Expanding outward sweep across all remaining unvisited pages (full-board coverage).
+            if sid_row is None:
+                center = anchor if anchor is not None else max(2, min(total_pages, lo))
+                max_dist = max(center - 2, total_pages - center)
+                for dist in range(0, max_dist + 1):
+                    cands = (center,) if dist == 0 else (center + dist, center - dist)
+                    for cand in cands:
+                        if 2 <= cand <= total_pages and cand not in visited:
+                            _visit(cand)
+                            if sid_row is not None:
+                                break
+                    if sid_row is not None:
+                        break
+        else:
+            # Sequential scan across pages 2..total_pages; single-page errors never abort later pages.
+            for page in range(2, total_pages + 1):
+                if page in visited:
+                    continue
+                _visit(page)
+                if sid_row is not None:
+                    break
+
+        # Preserve global team-best invariant if score-guided jump skipped earlier pages in multi-user contests.
+        if (track_team
+                and sid_row is not None
+                and sid_page is not None
+                and sid_page > 1
+                and best_team_page != 1
+                and not _is_team_aggregated_row(sid_row)
+                and (len(uids) > 1 or bool((team_name or "").strip()))):
+            upper = min(sid_page, best_team_page) if best_team_page is not None else sid_page
+            for page in range(2, upper):
+                if page in visited:
+                    continue
+                prev_best_page = best_team_page
+                _visit(page)
+                if best_team_page is not None and best_team_page == page and best_team_page != prev_best_page:
+                    # Pages are descending by score: the first earlier page containing a team row holds the best score.
+                    break
+
+    if track_team:
+        if best_team_row is None:
+            best_team_row = sid_row
+        elif sid_row is not None:
+            sid_sc = extract_numeric_score(sid_row)
+            if sid_sc is not None and sid_sc > best_team_score:
+                best_team_row = sid_row
+    return sid_row, best_team_row, True, False
+
+
 def scan_ranking_pages(
     fetch_page: Callable[[int], Any],
     sid: str,
     *,
     max_pages: int = DEFAULT_MAX_RANKING_PAGES,
+    score_hint: float | None = None,
+    page_retries: int = 3,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any] | None:
     """Scan ranking pages 1..min(total_pages, max_pages) strictly matching `sid`."""
-    for page in range(1, max_pages + 1):
-        try:
-            payload = fetch_page(page)
-        except Exception:
-            break
-        if not isinstance(payload, dict):
-            break
-        rows = payload.get("rows") or []
-        matched = match_ranking_row_by_sid(rows, sid)
-        if matched is not None:
-            return matched
-        try:
-            total_pages = int(payload.get("pages") or 1)
-        except (TypeError, ValueError):
-            total_pages = 1
-        if page >= total_pages or not rows:
-            break
-    return None
+    sid_row, _, _, _ = _scan_ranking_core(
+        fetch_page,
+        sid,
+        team_user_ids=None,
+        max_pages=max_pages,
+        score_hint=score_hint,
+        page_retries=page_retries,
+        sleep_fn=sleep_fn,
+    )
+    return sid_row
 
 
 def scan_ranking_for_sid_and_team(
@@ -364,47 +659,26 @@ def scan_ranking_for_sid_and_team(
     team_name: str = "",
     *,
     max_pages: int = DEFAULT_MAX_RANKING_PAGES,
+    score_hint: float | None = None,
+    page_retries: int = 3,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Scan ranking pages for both the exact `sid` row AND the team's highest-scoring active row.
 
-    Ranking pages are ordered by `score` descending, so once we locate `sid` (or finish pages),
-    we have already inspected every higher-scoring page and therefore know the team's best active
-    board row across all teammate accounts.
+    Ranking pages are ordered by `score` descending. When `score_hint` is supplied, jumps straight
+    to the predicted score bracket to minimize requests and avoid rate limits, while preserving
+    full-board coverage and the team-best active row invariant.
     """
-    sid_row: dict[str, Any] | None = None
-    best_team_row: dict[str, Any] | None = None
-    best_team_score = -1.0
-    for page in range(1, max_pages + 1):
-        try:
-            payload = fetch_page(page)
-        except Exception:
-            break
-        if not isinstance(payload, dict):
-            break
-        rows = payload.get("rows") or []
-        cand_team = pick_best_team_ranking_row(rows, team_user_ids, team_name=team_name)
-        if cand_team is not None:
-            sc = extract_numeric_score(cand_team)
-            sc_val = sc if sc is not None else 0.0
-            if best_team_row is None or sc_val > best_team_score:
-                best_team_row = cand_team
-                best_team_score = sc_val
-        matched = match_ranking_row_by_sid(rows, sid)
-        if matched is not None:
-            sid_row = matched
-            break
-        try:
-            total_pages = int(payload.get("pages") or 1)
-        except (TypeError, ValueError):
-            total_pages = 1
-        if page >= total_pages or not rows:
-            break
-    if best_team_row is None:
-        best_team_row = sid_row
-    elif sid_row is not None:
-        sid_sc = extract_numeric_score(sid_row)
-        if sid_sc is not None and sid_sc > best_team_score:
-            best_team_row = sid_row
+    sid_row, best_team_row, _, _ = _scan_ranking_core(
+        fetch_page,
+        sid,
+        team_user_ids=team_user_ids,
+        team_name=team_name,
+        max_pages=max_pages,
+        score_hint=score_hint,
+        page_retries=page_retries,
+        sleep_fn=sleep_fn,
+    )
     return sid_row, best_team_row
 
 
@@ -415,17 +689,35 @@ def fetch_ranking_row_with_retry(
     status: str = "Pass",
     retry_delays: tuple[float, ...] = DEFAULT_RANKING_RETRY_DELAYS,
     max_pages: int = DEFAULT_MAX_RANKING_PAGES,
+    score_hint: float | None = None,
+    page_retries: int = 3,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any] | None:
     """Strict `sid` ranking scan with short backoff retry on `Pass` async ranking lag."""
-    row = scan_ranking_pages(fetch_page, sid, max_pages=max_pages)
-    if row is not None or status != "Pass":
+    row, _, page1_ok, page1_retryable = _scan_ranking_core(
+        fetch_page,
+        sid,
+        team_user_ids=None,
+        max_pages=max_pages,
+        score_hint=score_hint,
+        page_retries=page_retries,
+        sleep_fn=sleep_fn,
+    )
+    if row is not None or status != "Pass" or (not page1_ok and not page1_retryable):
         return row
     for delay in retry_delays:
         if delay > 0:
             sleep_fn(delay)
-        row = scan_ranking_pages(fetch_page, sid, max_pages=max_pages)
-        if row is not None:
+        row, _, page1_ok, page1_retryable = _scan_ranking_core(
+            fetch_page,
+            sid,
+            team_user_ids=None,
+            max_pages=max_pages,
+            score_hint=score_hint,
+            page_retries=page_retries,
+            sleep_fn=sleep_fn,
+        )
+        if row is not None or (not page1_ok and not page1_retryable):
             return row
     return None
 
@@ -439,21 +731,37 @@ def fetch_ranking_sid_and_team_with_retry(
     status: str = "Pass",
     retry_delays: tuple[float, ...] = DEFAULT_RANKING_RETRY_DELAYS,
     max_pages: int = DEFAULT_MAX_RANKING_PAGES,
+    score_hint: float | None = None,
+    page_retries: int = 3,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Fetch both exact `sid` row and team-best board row with retry on `Pass` async ranking lag."""
-    sid_row, team_row = scan_ranking_for_sid_and_team(
-        fetch_page, sid, team_user_ids, team_name=team_name, max_pages=max_pages
+    sid_row, team_row, page1_ok, page1_retryable = _scan_ranking_core(
+        fetch_page,
+        sid,
+        team_user_ids=team_user_ids,
+        team_name=team_name,
+        max_pages=max_pages,
+        score_hint=score_hint,
+        page_retries=page_retries,
+        sleep_fn=sleep_fn,
     )
-    if sid_row is not None or status != "Pass":
+    if sid_row is not None or status != "Pass" or (not page1_ok and not page1_retryable):
         return sid_row, team_row
     for delay in retry_delays:
         if delay > 0:
             sleep_fn(delay)
-        sid_row, team_row = scan_ranking_for_sid_and_team(
-            fetch_page, sid, team_user_ids, team_name=team_name, max_pages=max_pages
+        sid_row, team_row, page1_ok, page1_retryable = _scan_ranking_core(
+            fetch_page,
+            sid,
+            team_user_ids=team_user_ids,
+            team_name=team_name,
+            max_pages=max_pages,
+            score_hint=score_hint,
+            page_retries=page_retries,
+            sleep_fn=sleep_fn,
         )
-        if sid_row is not None:
+        if sid_row is not None or (not page1_ok and not page1_retryable):
             return sid_row, team_row
     return sid_row, team_row
 

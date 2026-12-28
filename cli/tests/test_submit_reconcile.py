@@ -51,6 +51,49 @@ class ReconcileTests(unittest.TestCase):
             self.assertEqual(len(res["kept"]), 2)
             self.assertEqual({r["title"] for r in res["kept"]}, {"OpA", "OpB"})
 
+    def test_run_caches_ranking_pages_once_per_problem(self) -> None:
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from opsb_core.services import submit_reconcile
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = pathlib.Path(td)
+            (ws / "results").mkdir()
+            (ws / "opsb.workspace.json").write_text(
+                json.dumps({"problems": [{"title": "OpA", "problem_id": "pid-a", "path": "OpA"}]}),
+                encoding="utf-8",
+            )
+            ranking_calls: list[int] = []
+
+            class _FakeClient:
+                user_id = "u1"
+                def load_session(self) -> bool: return True
+                def _get_json(self, path: str):
+                    if "/submissions/user/" in path:
+                        return [
+                            {"_id": "s1", "status": "Pass", "create_time": "2026-12-27T10:00:00Z"},
+                            {"_id": "s2", "status": "Pass", "create_time": "2026-12-27T10:05:00Z"},
+                            {"_id": "s3", "status": "Pass", "create_time": "2026-12-27T10:10:00Z"},
+                        ]
+                    if "/ranking?page=" in path:
+                        pg = int(path.split("page=")[1].split("&")[0])
+                        ranking_calls.append(pg)
+                        rows = [{"submission_id": "s3", "score": 42.5, "rank": 210}] if pg == 3 else [{"submission_id": f"x{pg}", "score": 90.0 - pg * 15}]
+                        return {"pages": 3, "rows": rows}
+                    raise AssertionError(path)
+                def get_submission(self, sid: str):
+                    return {"_id": sid, "status": "Pass", "result": [{"testcase_id": "c1", "testcase_status": "Pass", "time": 8.0, "best_time": 4.0}]}
+
+            fake_mod = types.SimpleNamespace(ICTClient=_FakeClient)
+            with mock.patch.dict(sys.modules, {"ict_cli": fake_mod}):
+                rep = submit_reconcile.run(ws, dry_run=True)
+            self.assertEqual(rep["board"][0]["best_score"], 42.5)
+            # Across 3 Pass submissions on a 3-page board, each ranking page is fetched at most once (<=3 calls, not 9!).
+            self.assertEqual(len(ranking_calls), len(set(ranking_calls)))
+            self.assertLessEqual(len(ranking_calls), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

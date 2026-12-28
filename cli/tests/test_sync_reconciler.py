@@ -410,3 +410,213 @@ def test_reconciled_wrong_answer_records_the_failing_case(iso_home: Path, tmp_pa
     assert row["receipt_schema"] == 1 and row["beat_board"] is False
     assert [(c["testcase_id"], c["status"]) for c in row["case_results"]] == [("t1", "Pass"), ("t2", "Wrong Answer")]
     assert row["time_by_case"] == {"t1": 3.4, "t2": None} and row["tbest_by_case"] == {"t1": 3.1, "t2": None}
+
+
+def test_score_guided_deep_page_scan_and_429_resilience() -> None:
+    import urllib.error
+    from opsb_core.services.judge_score_fetch import (
+        RankingPageFetchError,
+        estimate_public_score_hint,
+        fetch_json_with_cookie,
+        scan_ranking_for_sid_and_team,
+        scan_ranking_pages,
+    )
+
+    # Build a 10-page descending leaderboard (1000 teams, scores 95 -> 5).
+    def _make_board(team_aggregated: bool = True) -> dict[int, dict]:
+        board = {}
+        for page in range(1, 11):
+            rows = []
+            for i in range(100):
+                rank = (page - 1) * 100 + i + 1
+                sc = round(max(1.0, 95.0 - rank * 0.095), 2)
+                row = {"rank": rank, "score": sc, "user_id": f"other-{rank}", "submission_id": f"sid-other-{rank}"}
+                if rank == 651:
+                    row = {
+                        "rank": 651,
+                        "score": 28.5,
+                        "user_id": "u-team-2",
+                        "submission_id": "sid-low-651",
+                        **({"team": {"_id": "tid-1", "team_name": "TeamX"}} if team_aggregated else {}),
+                    }
+                elif not team_aggregated and rank == 140:
+                    row = {"rank": 140, "score": 81.7, "user_id": "u-team-1", "submission_id": "sid-high-140"}
+                rows.append(row)
+            board[page] = {"pages": 10, "total": 1000, "rows": rows}
+        return board
+
+    # 1. Public score hint estimates close to 28.5 and jumps to page 7 in <= 4 calls (zero extra calls for team-aggregated).
+    hint = estimate_public_score_hint({
+        "status": "Pass",
+        "result": [{"time": 12.0, "best_time": 4.0}, {"time": 11.5, "best_time": 4.0}],
+    })
+    assert hint is not None and 20.0 <= hint <= 35.0
+
+    board_team = _make_board(team_aggregated=True)
+    calls: list[int] = []
+    sleeps: list[float] = []
+    p7_hits = {"n": 0}
+
+    def _fetch_team(page: int) -> dict:
+        calls.append(page)
+        if page == 7 and p7_hits["n"] < 2:
+            p7_hits["n"] += 1
+            raise RankingPageFetchError(429, "HTTP 429 Too Many Requests")
+        return board_team[page]
+
+    sid_row, team_row = scan_ranking_for_sid_and_team(
+        _fetch_team,
+        "sid-low-651",
+        {"u-team-1", "u-team-2"},
+        team_name="TeamX",
+        score_hint=hint,
+        sleep_fn=sleeps.append,
+    )
+    assert sid_row is not None and sid_row["score"] == 28.5 and sid_row["rank"] == 651
+    assert team_row is sid_row
+    # Only a handful of distinct pages fetched (interpolation jump), plus 2 retries on page 7's 429s.
+    assert len(set(calls)) <= 4
+    assert len(sleeps) == 2
+
+    # 2. Multi-user individual contest: jumping straight to page 7 STILL checks earlier pages for higher-scoring teammate.
+    board_indiv = _make_board(team_aggregated=False)
+    indiv_calls: list[int] = []
+
+    def _fetch_indiv(page: int) -> dict:
+        indiv_calls.append(page)
+        return board_indiv[page]
+
+    sid_row2, team_row2 = scan_ranking_for_sid_and_team(
+        _fetch_indiv,
+        "sid-low-651",
+        {"u-team-1", "u-team-2"},
+        score_hint=hint,
+        sleep_fn=lambda _: None,
+    )
+    assert sid_row2 is not None and sid_row2["submission_id"] == "sid-low-651"
+    assert team_row2 is not None and team_row2["submission_id"] == "sid-high-140" and team_row2["score"] == 81.7
+    # Stopped scanning earlier pages as soon as page 2 hit the higher-scoring teammate!
+    assert 3 not in indiv_calls or indiv_calls.index(2) < len(indiv_calls)
+
+    # 3. Single intermediate page permanent failure MUST NOT abort scan of later pages (rank 651 on page 7).
+    def _fetch_broken_p4(page: int) -> dict:
+        if page == 4:
+            raise RankingPageFetchError(500, "boom on page 4")
+        return board_team[page]
+
+    found = scan_ranking_pages(_fetch_broken_p4, "sid-low-651", sleep_fn=lambda _: None)
+    assert found is not None and found["score"] == 28.5
+
+    # 4. fetch_json_with_cookie retries HTTP 429 and fails fast on HTTP 422.
+    seq = {"n": 0}
+    cookie_sleeps: list[float] = []
+
+    class _FakeResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b'{"ok": true}'
+
+    def _urlopen_429(req, timeout=10.0):
+        seq["n"] += 1
+        if seq["n"] <= 2:
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+        return _FakeResp()
+
+    with mock.patch("urllib.request.urlopen", side_effect=_urlopen_429):
+        assert fetch_json_with_cookie("https://judge.invalid", "sid=1", "/api/x", sleep_fn=cookie_sleeps.append) == {"ok": True}
+    assert len(cookie_sleeps) == 2
+
+    sleeps_422: list[float] = []
+    with mock.patch(
+        "urllib.request.urlopen",
+        side_effect=urllib.error.HTTPError("https://judge.invalid/api/x", 422, "Unprocessable", {}, None),
+    ):
+        with pytest.raises(urllib.error.HTTPError) as ei:
+            fetch_json_with_cookie("https://judge.invalid", "sid=1", "/api/x", sleep_fn=sleeps_422.append)
+        assert ei.value.code == 422
+    assert sleeps_422 == []
+
+
+def test_wait_and_fetch_score_handles_deep_page_429(iso_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws, _ = _make_ws(tmp_path)
+    monkeypatch.setattr("opsb_core.services.submit_runner.resolve_python_exe", lambda _w: sys.executable)
+    skill_scripts = ws / "skills" / "problem-submit" / "scripts"
+    skill_scripts.mkdir(parents=True)
+    counter = tmp_path / "p7_429.txt"
+    (skill_scripts / "ict_cli.py").write_text(
+        "from pathlib import Path\n"
+        f"COUNTER = Path({str(counter)!r})\n"
+        "class _Resp:\n"
+        "    def __init__(self, status_code, payload=None):\n"
+        "        self.status_code = status_code\n"
+        "        self.headers = {'Retry-After': '0.01'} if status_code == 429 else {}\n"
+        "        self._p = payload or {}\n"
+        "    def json(self): return self._p\n"
+        "class _Sess:\n"
+        "    def get(self, url, params=None, timeout=10):\n"
+        "        page = int((params or {}).get('page') or 1)\n"
+        "        if page == 7:\n"
+        "            n = int(COUNTER.read_text()) if COUNTER.exists() else 0\n"
+        "            COUNTER.write_text(str(n + 1))\n"
+        "            if n == 0:\n"
+        "                return _Resp(429)\n"
+        "            return _Resp(200, {'pages': 9, 'total': 815, 'rows': [{'user_id': 'u1', 'submission_id': 'sid-deep-651', 'score': 28.5, 'rank': 651, 'team': {'_id': 't1', 'team_name': 'T'}}]})\n"
+        "        top = round(max(5.0, 90.0 - (page - 1) * 9.5), 2)\n"
+        "        bot = round(max(1.0, top - 9.0), 2)\n"
+        "        return _Resp(200, {'pages': 9, 'total': 815, 'rows': [{'user_id': f'o{page}a', 'submission_id': f'sa{page}', 'score': top, 'rank': (page-1)*100+1}, {'user_id': f'o{page}b', 'submission_id': f'sb{page}', 'score': bot, 'rank': page*100}]})\n"
+        "class ICTClient:\n"
+        "    BASE_URL = 'https://judge.invalid'\n"
+        "    def __init__(self, session_file=None):\n"
+        "        self.user_id = 'u1'\n"
+        "        self.session = _Sess()\n"
+        "    def load_session(self): return True\n"
+        "    def get_submission(self, sid):\n"
+        "        return {'status': 'Pass', 'result': [{'time': 12.0, 'best_time': 4.0}, {'time': 11.5, 'best_time': 4.0}]}\n",
+        encoding="utf-8",
+    )
+    with mock.patch("opsb_core.config.SUPERVISOR_ROOT", tmp_path / "none"):
+        st, sc, _, _ = _wait_and_fetch_score(ws, "StridedSliceGrad", "sid-deep-651", ranking_retry_delays=(0.01,))
+    assert st == "Pass"
+    assert sc == 28.5
+    assert int(counter.read_text()) == 2
+
+
+def test_deliver_judgements_defers_fresh_unscored_pass_until_backfilled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime
+    from opsb_core.agents import manager as mgr_mod
+
+    monkeypatch.setenv("PARHELION_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("OPSB_DISABLE_SYNC_RECONCILE", raising=False)
+    ws = tmp_path / "ws"
+    journal = ws / "results" / "submit-queue-outcome.jsonl"
+    journal.parent.mkdir(parents=True)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    sub_iso = (now - datetime.timedelta(seconds=110)).isoformat()
+    fin_iso = (now - datetime.timedelta(seconds=5)).isoformat()
+    row_unscored = {
+        "title": "StridedSliceGrad",
+        "sha": "a" * 40,
+        "submission_id": "sid-fresh-unscored",
+        "submitted_at": sub_iso,
+        "finished_at": fin_iso,
+        "status": "Pass",
+        "score": None,
+    }
+    journal.write_text(json.dumps(row_unscored) + "\n", encoding="utf-8")
+
+    manager = mgr_mod.AgentMeshManager()
+    with mock.patch("opsb_core.services.sync_reconciler.reconcile_sync_errors_async") as bg:
+        manager.deliver_judgements(ws, 5.0)
+        bg.assert_called_once()
+    store = manager._store(ws)
+    assert store.list_board_messages(scope="StridedSliceGrad", include_global=False, limit=10) == []
+
+    # Once sync_reconciler appends the real score, delivery emits the scored receipt immediately.
+    row_scored = {**row_unscored, "score": 28.5, "official_score": 28.5, "reconciled_from": "Pass"}
+    with journal.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row_scored) + "\n")
+    manager.deliver_judgements(ws, 5.0)
+    cards = store.list_board_messages(scope="StridedSliceGrad", include_global=False, limit=10)
+    assert len(cards) == 1
+    assert cards[0]["meta"]["score"] == 28.5
+

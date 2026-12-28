@@ -1106,7 +1106,7 @@ def _wait_and_fetch_score(
     title: str,
     submission_id: str,
     session_file: str = "",
-    ranking_retry_delays: tuple[float, ...] = (1.5, 3.0),
+    ranking_retry_delays: tuple[float, ...] = (2.0, 4.0, 6.0),
     submitted_at: str = "",
     evidence: dict | None = None,
 ) -> tuple[str, float | None, list[float], list[float]]:
@@ -1132,6 +1132,8 @@ def _wait_and_fetch_score(
         "from ict_cli import ICTClient\n"
         "from opsb_core.services import judge_rules\n"
         "from opsb_core.services.judge_score_fetch import (\n"
+        "    RankingPageFetchError,\n"
+        "    estimate_public_score_hint,\n"
         "    extract_case_results,\n"
         "    extract_numeric_score,\n"
         "    extract_public_times,\n"
@@ -1172,13 +1174,22 @@ def _wait_and_fetch_score(
         "try:\n"
         f"    pid = resolve_problem_id(root, {title!r})\n"
         "    if pid:\n"
+        "        score_hint = estimate_public_score_hint(sub_detail) if status == 'Pass' else None\n"
         "        def _fetch_page(page):\n"
-        "            resp = client.session.get(client.BASE_URL + f'/api/problems/{pid}/ranking', params={'page': page, 'size': 100}, timeout=5)\n"
-        "            payload = resp.json() if resp.status_code == 200 else {}\n"
-        "            if page == 1: ranking.update(payload)\n"
+        "            resp = client.session.get(client.BASE_URL + f'/api/problems/{pid}/ranking', params={'page': page, 'size': 100}, timeout=10)\n"
+        "            if resp.status_code != 200:\n"
+        "                hdr = getattr(resp, 'headers', None) or {}\n"
+        "                ra_raw = hdr.get('Retry-After') if hasattr(hdr, 'get') else None\n"
+        "                try:\n"
+        "                    ra = float(ra_raw) if ra_raw is not None else None\n"
+        "                except (TypeError, ValueError):\n"
+        "                    ra = None\n"
+        "                raise RankingPageFetchError(resp.status_code, f'HTTP {resp.status_code}', retry_after=ra)\n"
+        "            payload = resp.json()\n"
+        "            if page == 1 and isinstance(payload, dict): ranking.update(payload)\n"
         "            return payload\n"
         "        rank_row, team_best_row = fetch_ranking_sid_and_team_with_retry(\n"
-        f"            _fetch_page, {submission_id!r}, team_uids, team_name=team_name, status=status, retry_delays={tuple(ranking_retry_delays)!r}\n"
+        f"            _fetch_page, {submission_id!r}, team_uids, team_name=team_name, status=status, retry_delays={tuple(ranking_retry_delays)!r}, score_hint=score_hint\n"
         "        )\n"
         "except Exception:\n"
         "    rank_row = None\n"
@@ -1186,7 +1197,7 @@ def _wait_and_fetch_score(
         "score, pub_times, pub_tbest = resolve_score_and_times(sub_detail, rank_row, status)\n"
         f"if status == 'Pass' and score is None and ranking and sub_detail.get('_id') == {submission_id!r} and sub_detail.get('problem_id') == pid:\n"
         "    try:\n"
-        "        rule = client.session.get(client.BASE_URL + f'/api/problems/{pid}', timeout=5).json()\n"
+        "        rule = client.session.get(client.BASE_URL + f'/api/problems/{pid}', timeout=10).json()\n"
         "        try:\n"
         f"            judge_rules.save(root, {title!r}, rule)\n"
         "        except Exception:\n"

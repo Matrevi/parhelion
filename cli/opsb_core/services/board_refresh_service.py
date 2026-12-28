@@ -22,7 +22,11 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from .judge_score_fetch import TERMINAL_JUDGE_STATUSES
+from .judge_score_fetch import (
+    TERMINAL_JUDGE_STATUSES,
+    _page_score_range,
+    fetch_json_with_cookie,
+)
 from typing import Any, Callable
 
 from ..config import SUPERVISOR_ROOT, invalidate_ttl_cache, parse_iso, read_json, read_jsonl, resolve_python_exe, utc_now
@@ -277,16 +281,7 @@ def _all_team_sessions() -> list[tuple[str, str, str]]:
 
 
 def _get_json(base: str, cookie: str, path: str) -> Any:
-    req = urllib.request.Request(
-        base + path,
-        headers={
-            "Accept": "application/json",
-            "Cookie": cookie,
-            "User-Agent": "opsb-board-refresh/1.0",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SEC) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return fetch_json_with_cookie(base, cookie, path, timeout=REQUEST_TIMEOUT_SEC)
 
 
 def _latest_submit_epoch(workspace: Path) -> float:
@@ -520,23 +515,11 @@ def refresh_board_and_recalibrate(
                 our_row: dict[str, Any] | None = None
                 tc_ids: list[str] = []
 
-                page = 1
-                while True:
-                    d = _get_json(base, cookie, f"/api/problems/{pid}/ranking?page={page}&size=100")
-                    if not isinstance(d.get("rows"), list) or "pages" not in d:
-                        raise ValueError(f"Incomplete ranking response for {title}")
-                    if page == 1:
-                        total_cases = int(d["total_testcase_count"]) if d.get("total_testcase_count") else None
-                        tcs = d.get("testcases") or []
-                        tbest_list = [float(x["tbest"]) for x in tcs if x.get("tbest") is not None]
-                        tc_ids = [str(x.get("id") or x.get("_id") or "") for x in tcs if x.get("tbest") is not None]
-                        rows1 = d.get("rows") or []
-                        if rows1:
-                            frontier_top1 = round(float(rows1[0].get("score") or 0.0), 2)
-                            frontier_top5 = round(float(rows1[min(4, len(rows1) - 1)].get("score") or 0.0), 2)
-                            frontier_tiers = extract_frontier_tiers(rows1)
-                            frontier_scores = extract_frontier_scores(rows1, limit=100)
-                    rows = d.get("rows") or []
+                prev_entry = prev_boards.get(title) or {}
+                prev_snap_for_hint = snap.get(title) if isinstance(snap.get(title), dict) else {}
+
+                def _match_our_row(rows: list[Any]) -> dict[str, Any] | None:
+                    best: dict[str, Any] | None = None
                     for r in rows:
                         if not isinstance(r, dict):
                             continue
@@ -552,16 +535,107 @@ def refresh_board_and_recalibrate(
                         if scope:
                             is_team_row = ranking_service.matches_team(r, scope["team_id"], scope["team_name"])
                         if is_team_row:
-                            # Prefer highest-scoring / lowest-rank team row across all teammate accounts
-                            if our_row is None or float(r.get("score") or 0.0) > float(our_row.get("score") or 0.0):
-                                our_row = r
-                    if our_row is not None or page >= int(d.get("pages") or 1):
-                        break
-                    if not rows:
-                        raise ValueError(f"Missing ranking page {page} for {title}")
-                    page += 1
+                            if best is None or float(r.get("score") or 0.0) > float(best.get("score") or 0.0):
+                                best = r
+                    return best
 
-                prev_entry = prev_boards.get(title) or {}
+                d1 = _get_json(base, cookie, f"/api/problems/{pid}/ranking?page=1&size=100")
+                if not isinstance(d1.get("rows"), list) or "pages" not in d1:
+                    raise ValueError(f"Incomplete ranking response for {title}")
+                ranking_total = d1.get("total")
+                total_pages = max(1, int(d1.get("pages") or 1))
+                total_cases = int(d1["total_testcase_count"]) if d1.get("total_testcase_count") else None
+                tcs = d1.get("testcases") or []
+                tbest_list = [float(x["tbest"]) for x in tcs if x.get("tbest") is not None]
+                tc_ids = [str(x.get("id") or x.get("_id") or "") for x in tcs if x.get("tbest") is not None]
+                rows1 = d1.get("rows") or []
+                if rows1:
+                    frontier_top1 = round(float(rows1[0].get("score") or 0.0), 2)
+                    frontier_top5 = round(float(rows1[min(4, len(rows1) - 1)].get("score") or 0.0), 2)
+                    frontier_tiers = extract_frontier_tiers(rows1)
+                    frontier_scores = extract_frontier_scores(rows1, limit=100)
+                our_row = _match_our_row(rows1)
+
+                if our_row is None and total_pages > 1:
+                    if not rows1:
+                        raise ValueError(f"Missing ranking page 1 for {title}")
+                    visited_pages: set[int] = {1}
+
+                    def _load_page(pg: int) -> list[Any]:
+                        nonlocal our_row
+                        visited_pages.add(pg)
+                        dp = _get_json(base, cookie, f"/api/problems/{pid}/ranking?page={pg}&size=100")
+                        if not isinstance(dp.get("rows"), list) or "pages" not in dp:
+                            raise ValueError(f"Incomplete ranking response for {title}")
+                        r_list = dp.get("rows") or []
+                        if not r_list and pg < total_pages:
+                            raise ValueError(f"Missing ranking page {pg} for {title}")
+                        cand = _match_our_row(r_list)
+                        if cand is not None and (our_row is None or float(cand.get("score") or 0.0) > float(our_row.get("score") or 0.0)):
+                            our_row = cand
+                        return r_list
+
+                    # In team-scoped contests each team has a single row: use score/rank hint to jump directly.
+                    raw_hint = prev_snap_for_hint.get("score")
+                    if not isinstance(raw_hint, (int, float)) or isinstance(raw_hint, bool) or float(raw_hint) <= 0.0:
+                        raw_hint = prev_entry.get("our_score")
+                    score_hint = (
+                        float(raw_hint)
+                        if isinstance(raw_hint, (int, float)) and not isinstance(raw_hint, bool) and float(raw_hint) > 0.0
+                        else None
+                    )
+                    rank_hint_raw = prev_snap_for_hint.get("rank") or prev_entry.get("our_rank")
+                    rank_hint = int(rank_hint_raw) if isinstance(rank_hint_raw, int) and rank_hint_raw > 100 else None
+
+                    if scope and total_pages >= 3 and (score_hint is not None or rank_hint is not None):
+                        anchor_page: int | None = None
+                        if score_hint is not None:
+                            lo, hi = 2, total_pages
+                            _, p1_bot = _page_score_range(rows1)
+                            hi_sc, lo_sc = p1_bot, 0.0
+                            while lo <= hi and our_row is None:
+                                if hi_sc is not None and hi_sc > lo_sc:
+                                    frac = max(0.0, min(1.0, (hi_sc - score_hint) / (hi_sc - lo_sc)))
+                                    guess = lo + int(round(frac * (hi - lo)))
+                                else:
+                                    guess = (lo + hi) // 2
+                                guess = max(lo, min(hi, guess))
+                                if guess in visited_pages:
+                                    anchor_page = guess
+                                    break
+                                r_list = _load_page(guess)
+                                if our_row is not None:
+                                    break
+                                pg_top, pg_bot = _page_score_range(r_list)
+                                if pg_top is not None and score_hint > pg_top + 1e-6:
+                                    hi = guess - 1
+                                    lo_sc = pg_top
+                                elif pg_bot is not None and score_hint < pg_bot - 1e-6:
+                                    lo = guess + 1
+                                    hi_sc = pg_bot
+                                else:
+                                    anchor_page = guess
+                                    break
+                            center = anchor_page if anchor_page is not None else max(2, min(total_pages, lo))
+                        else:
+                            center = max(2, min(total_pages, (rank_hint - 1) // 100 + 1))  # type: ignore[operator]
+                        if our_row is None:
+                            max_dist = max(center - 2, total_pages - center)
+                            for dist in range(0, max_dist + 1):
+                                cands = (center,) if dist == 0 else (center + dist, center - dist)
+                                for cand_pg in cands:
+                                    if 2 <= cand_pg <= total_pages and cand_pg not in visited_pages:
+                                        _load_page(cand_pg)
+                                        if our_row is not None:
+                                            break
+                                if our_row is not None:
+                                    break
+                    else:
+                        for pg in range(2, total_pages + 1):
+                            _load_page(pg)
+                            if our_row is not None:
+                                break
+
                 prev_tbest = prev_entry.get("tbest") or []
                 tbest_delta_pct = None
                 if tbest_list and len(tbest_list) == len(prev_tbest) and sum(prev_tbest) > 0:
@@ -626,7 +700,7 @@ def refresh_board_and_recalibrate(
 
                 updated_problems[title] = {
                     "listed": our_row is not None,
-                    "ranking_total": d.get("total"),
+                    "ranking_total": ranking_total,
                     "board_submission_id": our_row.get("submission_id") if our_row else None,
                     "problem_id": pid,
                     "tbest": tbest_list,

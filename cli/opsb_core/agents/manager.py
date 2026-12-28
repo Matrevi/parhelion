@@ -1152,6 +1152,9 @@ class AgentMeshManager:
                 rows_by_title.setdefault(row["title"], []).append(row)
         requests = {(r.get("title"), r.get("sha"), r.get("queued_at")): r.get("agent_id")
                     for r in _cfg.read_jsonl(ws / "results/submit-queue.jsonl") if r.get("agent_id")}
+        from ..services.sync_reconciler import needs_score_backfill, reconcile_sync_errors_async
+
+        deferred_unscored = False
         for title, rows in rows_by_title.items():
             cal = _cfg.read_json(ws / "results" / title / "calibration.json", {})
             gamma = float(cal.get("decay_factor_gamma") or 1.0)
@@ -1187,6 +1190,20 @@ class AgentMeshManager:
                 age_from_latest = (latest_stamp - row_stamp).total_seconds()
                 row_stamp_utc = row_stamp if row_stamp.tzinfo else row_stamp.replace(tzinfo=timezone.utc)
                 age_from_now = (now_utc - row_stamp_utc).total_seconds()
+                settled_stamp = _cfg.parse_iso(row.get("finished_at") or row.get("submitted_at"))
+                settled_utc = (
+                    settled_stamp if settled_stamp.tzinfo else settled_stamp.replace(tzinfo=timezone.utc)
+                ) if settled_stamp else row_stamp_utc
+                age_since_settled = (now_utc - settled_utc).total_seconds()
+                # Defer brand-new scoreless Pass receipts briefly while fast score backfill resolves
+                # Judge async ranking lag, avoiding transient `score None` / false stagnation alerts.
+                if (
+                    os.environ.get("OPSB_DISABLE_SYNC_RECONCILE") != "1"
+                    and 0.0 <= age_since_settled < 90.0
+                    and needs_score_backfill(row)
+                ):
+                    deferred_unscored = True
+                    continue
                 if events and age_from_latest > 86400:
                     events = [(kind, message) for kind, message in events if kind != "stagnation"]
                 sha, sid = row.get("sha") or "", row["submission_id"]
@@ -1292,7 +1309,14 @@ class AgentMeshManager:
                 if author_rec and author_rec["lifecycle_mode"] != SLEEP_WAKE:
                     self._enqueue_to_worker(ws, author_rec, note, squad=True, spawn_runner=False)
                 self._notify()
-        self._feedback_versions[ws] = version
+        if deferred_unscored:
+            self._feedback_versions.pop(ws, None)
+            try:
+                reconcile_sync_errors_async(ws)
+            except Exception:
+                pass
+        else:
+            self._feedback_versions[ws] = version
 
     def _aux_idle_ttl_minutes(self, role_label: str, cfg: dict[str, Any] | None = None) -> float:
         doc = cfg if cfg is not None else _cfg.ConfigRepository.load()

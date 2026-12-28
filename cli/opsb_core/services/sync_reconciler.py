@@ -24,6 +24,7 @@ from . import judge_rules
 from .judge_score_fetch import (
     NON_TERMINAL_JUDGE_STATUSES,
     TERMINAL_JUDGE_STATUSES,
+    estimate_public_score_hint,
     extract_case_results,
     extract_numeric_score,
     extract_public_times,
@@ -196,12 +197,12 @@ def find_reconcile_candidates(
     return errs + orphans
 
 
-def _fetch_json(base_url: str, cookie: str, path: str, timeout: float = 5.0) -> Any:
+def _fetch_json(base_url: str, cookie: str, path: str, timeout: float = 10.0) -> Any:
     return fetch_json_with_cookie(base_url, cookie, path, timeout=timeout)
 
 
 def fast_score_backfill(row: dict[str, Any], now) -> bool:
-    dt = parse_iso(row.get("submitted_at") or row.get("finished_at"))
+    dt = parse_iso(row.get("finished_at") or row.get("submitted_at"))
     return bool(needs_score_backfill(row) and dt and 0 <= (now - dt).total_seconds() < 600.0
                 and os.environ.get("OPSB_DISABLE_SYNC_RECONCILE") != "1")
 
@@ -249,6 +250,7 @@ def _reconcile_one_candidate(
     force: bool,
     ttl_sec: float,
     request_timeout: float,
+    ranking_cache: dict[tuple[str, int], Any] | None = None,
 ) -> dict[str, Any] | None:
     sid = str(orig.get("submission_id") or "").strip()
     title = str(orig.get("title") or "").strip()
@@ -279,9 +281,16 @@ def _reconcile_one_candidate(
         base_url, cookie, _ = used_session
         team_uids = {uid for _, _, uid in sessions if uid}
         team_name = _resolve_team_name(workspace)
+        score_hint = estimate_public_score_hint(sub_detail)
         def fetch_page(page):
             nonlocal ranking
-            payload = _fetch_json(base_url, cookie, f"/api/problems/{pid}/ranking?page={page}&size=100", timeout=request_timeout)
+            cache_k = (pid, page)
+            if ranking_cache is not None and cache_k in ranking_cache:
+                payload = ranking_cache[cache_k]
+            else:
+                payload = _fetch_json(base_url, cookie, f"/api/problems/{pid}/ranking?page={page}&size=100", timeout=request_timeout)
+                if ranking_cache is not None and isinstance(payload, dict) and ("rows" in payload or "pages" in payload):
+                    ranking_cache[cache_k] = payload
             if page == 1 and isinstance(payload, dict):
                 ranking = payload
             return payload
@@ -293,6 +302,7 @@ def _reconcile_one_candidate(
             team_name=team_name,
             status=status,
             retry_delays=(),
+            score_hint=score_hint,
         )
 
     score, pub_times, pub_tbest = resolve_score_and_times(sub_detail, rank_row, status)
@@ -415,7 +425,7 @@ def reconcile_sync_errors(
     force: bool = False,
     max_age_hours: float = 72.0,
     ttl_sec: float = 45.0,
-    request_timeout: float = 5.0,
+    request_timeout: float = 10.0,
     max_items: int = 8,
 ) -> list[dict[str, Any]]:
     """Query Judge for unreconciled `sync_error`, `Pass(score=None)`, and orphan receipt submissions."""
@@ -427,6 +437,7 @@ def reconcile_sync_errors(
     if not candidates:
         return []
     reconciled: list[dict[str, Any]] = []
+    ranking_cache: dict[tuple[str, int], Any] = {}
     io_lock_path = results_dir / ".submit-queue-io.lock"
     checked = 0
     for orig in candidates:
@@ -437,7 +448,14 @@ def reconcile_sync_errors(
             break
         checked += 1
         fixed = _reconcile_one_candidate(
-            workspace, outcome_path, io_lock_path, orig, force=force, ttl_sec=ttl_sec, request_timeout=request_timeout
+            workspace,
+            outcome_path,
+            io_lock_path,
+            orig,
+            force=force,
+            ttl_sec=ttl_sec,
+            request_timeout=request_timeout,
+            ranking_cache=ranking_cache,
         )
         if fixed is not None:
             reconciled.append(fixed)

@@ -17,8 +17,8 @@ import subprocess
 import sys
 from typing import Any, Iterable
 
-from .judge_score_fetch import (extract_case_results, ingest_failed_receipt, normalize_receipt,
-                               resolve_score_and_times, scan_ranking_pages)
+from .judge_score_fetch import (estimate_public_score_hint, extract_case_results, ingest_failed_receipt,
+                               normalize_receipt, resolve_score_and_times, scan_ranking_pages)
 from .sync_reconciler import collapse_reconciled_outcomes
 
 RESULT_TERMINAL = {"Pass", "Wrong Answer", "Runtime Error", "Compile Error", "Time Limit Exceeded"}
@@ -193,6 +193,16 @@ def run(workspace: pathlib.Path, dry_run: bool = False) -> dict[str, Any]:
             entries = client._get_json(f"/api/submissions/user/{client.user_id}/problem/{pid}")
             if not isinstance(entries, list):
                 raise ValueError(f"Unexpected judge history for {p['title']}")
+            ranking_page_cache: dict[int, Any] = {}
+
+            def _fetch_ranking_page(page: int, _pid: str = pid, _cache: dict[int, Any] = ranking_page_cache) -> Any:
+                if page not in _cache:
+                    payload = client._get_json(f"/api/problems/{_pid}/ranking?page={page}&size=100")
+                    if isinstance(payload, dict) and ("rows" in payload or "pages" in payload):
+                        _cache[page] = payload
+                    return payload
+                return _cache[page]
+
             for entry in entries:
                 sid = entry["_id"]
                 status = entry.get("status")
@@ -200,7 +210,7 @@ def run(workspace: pathlib.Path, dry_run: bool = False) -> dict[str, Any]:
                     continue
                 detail = client.get_submission(sid)
                 ranking = scan_ranking_pages(
-                    lambda page: client._get_json(f"/api/problems/{pid}/ranking?page={page}&size=100"), sid
+                    _fetch_ranking_page, sid, score_hint=estimate_public_score_hint(detail)
                 ) if status == "Pass" else None
                 entry["score"], _, _ = resolve_score_and_times(detail, ranking, status)
                 cases = detail.get("result") or []
