@@ -199,12 +199,26 @@ struct ProblemTableView: View {
                 }
             }
             .frame(width: 74, alignment: .trailing)
-            .help(p.rawBestScore.map {
-                lang.tr(
-                    String(format: "同代折算最优 %.2f（原始峰值 %.2f · tbest γ=%.3f）", p.bestScore, $0, p.tbestDecayGamma ?? 1.0),
-                    String(format: "Contemporary Equiv Best %.2f (Raw Peak %.2f · tbest γ=%.3f)", p.bestScore, $0, p.tbestDecayGamma ?? 1.0)
+            .help({
+                let ath = p.denoisedAth ?? p.bestScore
+                let sePart = p.denoisedSe.map { String(format: "±%.2f", $0) } ?? ""
+                let nPart = p.sampleCount.map { n in
+                    (p.unreplicated == true)
+                        ? lang.tr(" n=\(n) 未复验", " n=\(n) unreplicated")
+                        : " n=\(n)"
+                } ?? ""
+                let peakPart = p.contempPeak.map {
+                    lang.tr(String(format: " · 尾峰 %.2f", $0), String(format: " · Peak %.2f", $0))
+                } ?? ""
+                let rawPart = (p.rawHistoricalBest ?? p.rawBestScore).map {
+                    lang.tr(String(format: " · 原始峰 %.2f", $0), String(format: " · Raw %.2f", $0))
+                } ?? ""
+                let gPart = String(format: " · tbest γ=%.3f", p.tbestDecayGamma ?? 1.0)
+                return lang.tr(
+                    String(format: "消噪 ATH %.2f%@%@%@%@%@", ath, sePart, nPart, peakPart, rawPart, gPart),
+                    String(format: "Denoised ATH %.2f%@%@%@%@%@", ath, sePart, nPart, peakPart, rawPart, gPart)
                 )
-            } ?? "")
+            }())
 
             Text(p.rank.map { "#\($0)" } ?? "—")
                 .font(.system(size: 12.5, design: .monospaced))

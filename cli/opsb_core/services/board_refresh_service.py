@@ -461,9 +461,9 @@ def refresh_board_and_recalibrate(
             scope = board_scope(workspace)
             if scope and not scope["team_name"]:
                 return {"ok": False, "error": "Awaiting captain team registration"}
-            prev_payload = read_json(bp, {}) if bp.is_file() else {}
-            if prev_payload.get("scope", {}) != scope:
-                prev_payload = {"scope": scope}
+            prev_payload_raw = read_json(bp, {}) if bp.is_file() else {}
+            scope_changed = bool(scope and prev_payload_raw.get("scope", {}) != scope)
+            prev_payload = {"scope": scope} if prev_payload_raw.get("scope", {}) != scope else prev_payload_raw
             prev_boards = prev_payload.get("problems", {}) if isinstance(prev_payload, dict) else {}
 
             # Mark attempt timestamp immediately so failures don't hot-loop
@@ -493,9 +493,10 @@ def refresh_board_and_recalibrate(
                 return {"ok": False, "error": f"no contest problems under {workspace}"}
 
             snap_path = workspace / "results" / "score-snapshot.json"
-            snap = read_json(snap_path, {}) if snap_path.is_file() else {}
+            snap = {} if scope_changed else (read_json(snap_path, {}) if snap_path.is_file() else {})
             if not isinstance(snap, dict):
                 snap = {}
+            snap_updates: dict[str, dict[str, Any]] = {}
 
             updated_problems: dict[str, Any] = {}
             drift_alerts: list[dict[str, Any]] = []
@@ -681,15 +682,22 @@ def refresh_board_and_recalibrate(
                     # Ranking rows may omit `"status"`; a positive ranking score is always a live Pass.
                     live_status = str(our_row.get("status") or ("Pass" if has_pos_score else (prev_snap.get("status") or "")))
                     live_score = round(float(raw_row_score or 0.0), 2) if live_status == "Pass" else 0.0
-                    snap[title] = {
+                    live_sid = our_row.get("submission_id") or prev_snap.get("submission_id")
+                    snap_entry = {
                         **prev_snap,
+                        "listed": True,
                         "rank": our_row.get("rank"),
                         "status": live_status,
-                        "submission_id": our_row.get("submission_id") or prev_snap.get("submission_id"),
+                        "submission_id": live_sid,
+                        "board_submission_id": live_sid,
                         "score": live_score,
+                        "live_score": live_score,
                         "public_times_us": our_times if our_times else prev_snap.get("public_times_us", []),
                         "board_refreshed_at": now_iso,
+                        **({"leader_score": frontier_top1} if frontier_top1 is not None else {}),
                     }
+                    snap[title] = snap_entry
+                    snap_updates[title] = snap_entry
                     if isinstance(prev_score, (int, float)) and abs(live_score - float(prev_score)) >= 0.05:
                         drift_alerts.append({
                             "title": title,
@@ -697,6 +705,21 @@ def refresh_board_and_recalibrate(
                             "score_after": live_score,
                             "delta": round(live_score - float(prev_score), 2),
                         })
+                elif scope:
+                    snap_entry = {
+                        "listed": False,
+                        "rank": None,
+                        "status": "unranked",
+                        "submission_id": None,
+                        "board_submission_id": None,
+                        "score": None,
+                        "live_score": None,
+                        "public_times_us": [],
+                        "board_refreshed_at": now_iso,
+                        **({"leader_score": frontier_top1} if frontier_top1 is not None else {}),
+                    }
+                    snap[title] = snap_entry
+                    snap_updates[title] = snap_entry
 
                 updated_problems[title] = {
                     "listed": our_row is not None,
@@ -732,8 +755,45 @@ def refresh_board_and_recalibrate(
                 _record_decay_anchors(workspace, updated_problems, now_iso)
             except Exception:
                 pass
-            if not scope:
-                _atomic_write_json(snap_path, snap)
+            # Atomically sync `results/score-snapshot.json` for BOTH scoped (team) and unscoped
+            # contests under `.score-snapshot.lock` so war-room, brief, report_views, and state_cache
+            # stay aligned with the live board without cross-scope pollution.
+            snap_path.parent.mkdir(parents=True, exist_ok=True)
+            with (snap_path.parent / ".score-snapshot.lock").open("a") as snap_lock:
+                fcntl.flock(snap_lock, fcntl.LOCK_EX)
+                try:
+                    if board_scope(workspace) == scope:
+                        active_titles = {str(p.get("title") or "") for p in problems if p.get("title")}
+                        if scope:
+                            # Keep only the active contest/team's problems; never carry over another scope.
+                            disk_snap = {} if scope_changed else (read_json(snap_path, {}) if snap_path.is_file() else {})
+                            if not isinstance(disk_snap, dict):
+                                disk_snap = {}
+                            merged_snap: dict[str, Any] = {
+                                k: v for k, v in disk_snap.items()
+                                if k in active_titles and isinstance(v, dict)
+                            }
+                            refresh_dt = parse_iso(now_iso)
+                            for title_k, fresh_row in snap_updates.items():
+                                disk_row = disk_snap.get(title_k)
+                                if (isinstance(disk_row, dict) and refresh_dt is not None
+                                        and disk_row.get("submission_id")
+                                        and str(disk_row.get("submission_id")) != str(fresh_row.get("submission_id") or "")):
+                                    disk_sub_dt = parse_iso(disk_row.get("submission_time"))
+                                    if disk_sub_dt is not None and disk_sub_dt > refresh_dt:
+                                        merged_snap[title_k] = disk_row
+                                        continue
+                                merged_snap[title_k] = fresh_row
+                            _atomic_write_json(snap_path, merged_snap)
+                        else:
+                            disk_snap = read_json(snap_path, {}) if snap_path.is_file() else {}
+                            if not isinstance(disk_snap, dict):
+                                disk_snap = {}
+                            merged_snap = dict(disk_snap)
+                            merged_snap.update(snap_updates)
+                            _atomic_write_json(snap_path, merged_snap)
+                finally:
+                    fcntl.flock(snap_lock, fcntl.LOCK_UN)
 
             calibrated_ok = False
             if recalibrate:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import statistics
@@ -360,13 +361,21 @@ def build_problem_models(
     from .board_refresh_service import current_board, estimate_rank_for_score
     snapshot, live_boards, scope = current_board(workspace, {p["title"]: p for p in meta["problems"]})
     estimator = None
+    receipts_mod = None
     try:
         from ..config import ensure_scheduler_path
         ensure_scheduler_path()
+        from scheduler import receipts as receipts_mod
         from scheduler.estimator import ScoreEstimator
         estimator = ScoreEstimator(workspace)
     except Exception:
         estimator = None
+        try:
+            from ..config import ensure_scheduler_path
+            ensure_scheduler_path()
+            from scheduler import receipts as receipts_mod
+        except Exception:
+            receipts_mod = None
     reconciled = read_json(results_dir/"scoring-evidence/board-reconciled.json",{}).get("board",[])
     judge_counts = {p["title"]:next((a["cases_total"] for a in sorted(p.get("attempts",[]),
                     key=lambda a:str(a.get("judge_at") or ""),reverse=True) if a.get("cases_total")),None)
@@ -422,12 +431,14 @@ def build_problem_models(
 
         raw_peak_sc, raw_peak_sha, raw_peak_at = hist_idx["raw_best_by_prob"].get(title, (cur_score, active_sha, ""))
 
-        # Group historical Pass runs by 7-char SHA prefix to compute multi-draw Contemporary Equiv Best Ŝ_best
-        runs_by_sha: dict[str, list[tuple[float, Any, str]]] = {}
+        # Group historical Pass runs by full SHA (falling back to 7-char prefix) for fallback ATH
+        runs_by_sha: dict[str, list[tuple[float, Any, str, str]]] = {}
         for h in hist_idx["history_by_prob"].get(title, []):
             if h.get("status") == "Pass" and (h.get("score") or 0) > 0 and h.get("sha"):
-                s7 = h["sha"][:7]
-                runs_by_sha.setdefault(s7, []).append((float(h["score"]), parse_iso(h.get("at")), h["sha"]))
+                s_key = h["sha"]
+                runs_by_sha.setdefault(s_key, []).append(
+                    (float(h["score"]), parse_iso(h.get("at")), h["sha"], str(h.get("submission_id") or ""))
+                )
 
         ledger = None
         if estimator is not None:
@@ -436,44 +447,114 @@ def build_problem_models(
             except Exception:
                 ledger = None
 
+        denoised_sigma = 2.70
+        denoised_sigma_scope = "constant"
+        denoised_se = 0.0
+        denoised_mean = 0.0
+        denoised_min = 0.0
+        denoised_max = 0.0
+        denoised_lcb = 0.0
+        sample_count = 0
+        unreplicated = False
+        contemp_peak = 0.0
+        contemp_peak_sha = raw_peak_sha
+        raw_historical_best = round(raw_peak_sc, 2)
+
         if ledger is not None and (ledger.historical_best_sha is not None or not runs_by_sha):
-            # Single source of truth with scheduler.estimator (cross-era tbest(t) shift + decay anchors)
-            best_score = round(max(cur_score, float(ledger.contemporary_best_score or 0.0)), 2)
+            # Single source of truth with scheduler.estimator (four decoupled ATH metrics; no Identity Rule clobber)
+            best_score = round(float(ledger.denoised_ath or ledger.contemporary_best_score or 0.0), 2)
             hist_best_sha = ledger.historical_best_sha or raw_peak_sha
             gamma_p = float(ledger.decay_factor_gamma)
             if ledger.active_board_sha and not active_sha:
                 active_sha = ledger.active_board_sha
+            denoised_sigma = round(float(ledger.denoised_sigma), 3)
+            denoised_sigma_scope = str(ledger.denoised_sigma_scope or "constant")
+            denoised_se = round(float(ledger.denoised_se), 2)
+            denoised_mean = round(float(ledger.denoised_mean), 2)
+            denoised_min = round(float(ledger.denoised_min), 2)
+            denoised_max = round(float(ledger.denoised_max), 2)
+            denoised_lcb = round(float(ledger.denoised_lcb), 2)
+            sample_count = int(ledger.sample_count)
+            unreplicated = bool(ledger.unreplicated)
+            contemp_peak = round(float(ledger.contemp_peak or best_score), 2)
+            contemp_peak_sha = ledger.contemp_peak_sha or hist_best_sha
+            raw_historical_best = round(float(ledger.raw_historical_best or raw_peak_sc), 2)
         else:
-            best_equiv = cur_score
+            best_sel = -1e9
+            best_equiv = 0.0
             best_equiv_sha = active_sha
-            for s7, runs in runs_by_sha.items():
+            best_draws_fb: list[float] = []
+            for s_key, runs in runs_by_sha.items():
                 full_s = max((r[2] for r in runs), key=len)
-                if active_sha and s7 == active_sha[:7] and cur_score > 0:
-                    # Active SHA is already on the live board right now -> contemporary score IS cur_score!
-                    cand_equiv = cur_score
-                else:
-                    discounted = []
-                    for r_sc, r_dt, _ in runs:
-                        if active_dt and r_dt and abs((r_dt - active_dt).total_seconds()) <= 86400:
-                            discounted.append(r_sc * gamma_p)
-                        elif r_dt:
-                            age_d = max(0.0, (now_dt - r_dt).total_seconds() / 86400.0)
-                            discounted.append(r_sc * max(0.82, 1.0 - daily_decay * age_d))
-                        else:
-                            discounted.append(r_sc * gamma_p)
-                    cand_equiv = sum(discounted) / len(discounted)
-                if cand_equiv > best_equiv + 1e-6:
+                discounted: list[float] = []
+                for r_sc, r_dt, _, r_sid in runs:
+                    if board_id and r_sid and str(r_sid) == str(board_id) and cur_score > 0:
+                        discounted.append(cur_score)
+                    elif active_dt and r_dt and abs((r_dt - active_dt).total_seconds()) <= 86400:
+                        discounted.append(r_sc * gamma_p)
+                    elif r_dt:
+                        age_d = max(0.0, (now_dt - r_dt).total_seconds() / 86400.0)
+                        discounted.append(r_sc * max(0.82, 1.0 - daily_decay * age_d))
+                    else:
+                        discounted.append(r_sc * gamma_p)
+                if not discounted:
+                    continue
+                pk = max(discounted)
+                if pk > contemp_peak + 1e-6:
+                    contemp_peak = pk
+                    contemp_peak_sha = full_s
+                n_k = len(discounted)
+                cand_equiv = float(statistics.median(discounted)) if n_k >= 3 else (sum(discounted) / n_k)
+                se_k = denoised_sigma / math.sqrt(n_k)
+                sel_k = cand_equiv - 1.96 * se_k
+                if sel_k > best_sel + 1e-6:
+                    best_sel = sel_k
                     best_equiv = cand_equiv
                     best_equiv_sha = full_s
+                    best_draws_fb = discounted
 
-            best_score = round(best_equiv, 2)
+            if best_draws_fb:
+                best_score = round(best_equiv, 2)
+                sample_count = len(best_draws_fb)
+                unreplicated = sample_count == 1
+                denoised_se = round(denoised_sigma / math.sqrt(sample_count), 2)
+                denoised_mean = round(sum(best_draws_fb) / sample_count, 2)
+                denoised_min = round(min(best_draws_fb), 2)
+                denoised_max = round(max(best_draws_fb), 2)
+                denoised_lcb = round(best_equiv - 1.96 * denoised_se, 2)
+                contemp_peak = round(max(contemp_peak, best_score), 2)
+            elif cur_score > 0:
+                best_score = round(cur_score, 2)
+                sample_count = 1
+                unreplicated = True
+                denoised_se = round(denoised_sigma, 2)
+                denoised_mean = best_score
+                denoised_min = best_score
+                denoised_max = best_score
+                denoised_lcb = round(best_score - 1.96 * denoised_sigma, 2)
+                contemp_peak = best_score
+                contemp_peak_sha = active_sha
+            else:
+                best_score = 0.0
             hist_best_sha = best_equiv_sha or raw_peak_sha
 
         b_info = boards.get(title, {})
-        tcs_raw = b_info.get("testcases") or []
-        case_count = judge_case_count(b_info,live,judge_counts.get(title))
-        if not tcs_raw:
-            tcs_raw = [{"tbest":v} for v in live.get("tbest",[])]
+        live_tbest = [
+            float(v) for v in (live.get("tbest") or [])
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0
+        ]
+        raw_tcs = b_info.get("testcases") or []
+        if raw_tcs:
+            tcs_raw = [dict(tc) for tc in raw_tcs]
+            if live_tbest:
+                pub_i = 0
+                for tc in tcs_raw:
+                    if not tc.get("hidden") and pub_i < len(live_tbest):
+                        tc["tbest"] = live_tbest[pub_i]
+                        pub_i += 1
+        else:
+            tcs_raw = [{"tbest": v} for v in live_tbest]
+        case_count = judge_case_count(b_info, live, judge_counts.get(title))
         b_rows = b_info.get("rows") or []
         total_teams = live.get("ranking_total") or (b_info.get("meta") or {}).get("total") or len(b_rows) or None
         ldr = b_rows[0] if b_rows else {}
@@ -517,21 +598,49 @@ def build_problem_models(
             our_rank=rank if isinstance(rank, int) else None,
         )
 
-        pub_tbest, pub_ratios = [], []
-        for idx in range(len(tcs_raw)):
-            if tcs_raw[idx].get("hidden"):
+        pub_tbest: list[float] = []
+        pub_ours_aligned: list[float] = []
+        pub_tbest_aligned: list[float] = []
+        pub_case_count = 0
+        for tc in tcs_raw:
+            if tc.get("hidden"):
                 continue
-            tb = tcs_raw[idx].get("tbest")
+            pub_idx = pub_case_count
+            pub_case_count += 1
+            tb = tc.get("tbest")
             if tb is not None:
                 pub_tbest.append(float(tb))
-                if idx < len(ours_pub) and ours_pub[idx] > 0:
-                    pub_ratios.append(min(1.0, float(tb) / ours_pub[idx]))
+                if pub_idx < len(ours_pub) and ours_pub[pub_idx] > 0:
+                    pub_ours_aligned.append(ours_pub[pub_idx])
+                    pub_tbest_aligned.append(float(tb))
 
-        slot_points = 100 / case_count if case_count else None
-        public_pts = round(slot_points * sum(pub_ratios), 2) if slot_points and pub_ratios else 0.0
-        hidden_pts = round(max(0.0, cur_score - public_pts), 2) if cur_score > 0 else 0.0
-        hidden_max = 100 - (slot_points or 0) * sum(not x.get("hidden") for x in tcs_raw)
-        implied_r = round(hidden_pts / hidden_max, 4) if slot_points and hidden_max > 0 else 0.0
+        def _eff_log15(t_us: float, tb_us: float) -> float:
+            if receipts_mod is not None:
+                return float(receipts_mod.case_efficiency(t_us, tb_us))
+            if t_us <= 0 or tb_us <= 0:
+                return 0.0
+            return 1.0 / (1.0 + math.log(max(t_us, tb_us) / tb_us) / math.log(1.5))
+
+        eff_total_cases = case_count or len(tcs_raw) or 50
+        if receipts_mod is not None and case_count:
+            bd = receipts_mod.public_hidden_breakdown(
+                cur_score,
+                pub_ours_aligned,
+                pub_tbest_aligned,
+                total_cases=eff_total_cases,
+                public_case_count=pub_case_count or len(pub_tbest) or 5,
+            )
+            pub_ratios = bd["public_r_list"]
+            public_pts = bd["public_pts"]
+            hidden_pts = bd["hidden_pts"]
+            implied_r = bd["implied_hidden_r"]
+        else:
+            pub_ratios = [_eff_log15(ot, tb) for ot, tb in zip(pub_ours_aligned, pub_tbest_aligned)]
+            slot_points = 100.0 / case_count if case_count else None
+            public_pts = round(slot_points * sum(pub_ratios), 2) if slot_points and pub_ratios else 0.0
+            hidden_pts = round(max(0.0, cur_score - public_pts), 2) if cur_score > 0 else 0.0
+            hidden_max = 100.0 - (slot_points or 0.0) * pub_case_count
+            implied_r = round(hidden_pts / hidden_max, 4) if slot_points and hidden_max > 0 else 0.0
 
         all_cases = []
         for i in range(case_count or len(tcs_raw)):
@@ -540,7 +649,18 @@ def build_problem_models(
             tb = float(tc["tbest"]) if tc.get("tbest") is not None else None
             ot = ours_pub[i] if i < len(ours_pub) else None
             lt = leader_times[i] if i < len(leader_times) else None
-            r = round(min(1.0, tb / ot), 4) if (tb is not None and ot and ot > 0) else None
+            has_pair = tb is not None and ot is not None and ot > 0
+            r_exact = _eff_log15(ot, tb) if has_pair else None
+            r = round(r_exact, 4) if r_exact is not None else None
+            if has_pair and case_count:
+                pts_val = (
+                    float(receipts_mod.case_slot_points(ot, tb, total_cases=case_count))
+                    if receipts_mod is not None
+                    else (100.0 / case_count) * float(r_exact or 0.0)
+                )
+                case_pts = round(pts_val, 3)
+            else:
+                case_pts = None
             all_cases.append(
                 {
                     "index": i + 1,
@@ -551,7 +671,7 @@ def build_problem_models(
                     "ours_us": round(ot, 4) if ot is not None else None,
                     "leader_us": round(lt, 4) if lt is not None else None,
                     "ratio": r,
-                    "points": round(slot_points * r, 3) if r is not None and slot_points else None,
+                    "points": case_pts,
                 }
             )
 
@@ -627,9 +747,23 @@ def build_problem_models(
                 "board_listed": listed,
                 "board_score": live.get("our_score") if listed is not None else snap_row.get("score"),
                 "weighted_score": round(diff * cur_score, 2),
+                "live_score": round(cur_score, 2),
                 "best_score": round(best_score, 2),
+                "denoised_ath": round(best_score, 2),
+                "denoised_se": denoised_se,
+                "denoised_mean": denoised_mean,
+                "denoised_min": denoised_min,
+                "denoised_max": denoised_max,
+                "denoised_sigma": denoised_sigma,
+                "denoised_sigma_scope": denoised_sigma_scope,
+                "denoised_lcb": denoised_lcb,
+                "sample_count": sample_count,
+                "unreplicated": unreplicated,
+                "contemp_peak": contemp_peak,
+                "contemp_peak_sha": contemp_peak_sha,
                 "best_estimated_rank": best_estimated_rank,
-                "raw_best_score": round(raw_peak_sc, 2),
+                "raw_best_score": raw_historical_best,
+                "raw_historical_best": raw_historical_best,
                 "raw_best_at": raw_peak_at,
                 "tbest_decay_gamma": round(gamma_p, 4),
                 "active_sha": active_sha,
@@ -663,7 +797,21 @@ def build_problem_models(
             }
         )
 
-    closing_pot = sum(p["difficulty"] * p["best_score"] for p in problems_out)
+    closing_pot = sum(p["difficulty"] * p["denoised_ath"] for p in problems_out)
+    denoised_raw = sum(p["denoised_ath"] for p in problems_out)
+    contemp_peak_weighted = sum(p["difficulty"] * p["contemp_peak"] for p in problems_out)
+    contemp_peak_raw = sum(p["contemp_peak"] for p in problems_out)
+    raw_hist_weighted = sum(p["difficulty"] * p["raw_historical_best"] for p in problems_out)
+    raw_hist_raw = sum(p["raw_historical_best"] for p in problems_out)
+    se_w_sq = 0.0
+    se_r_sq = 0.0
+    for p in problems_out:
+        n_p = int(p.get("sample_count") or 0)
+        sig_p = float(p.get("denoised_sigma") or 0.0)
+        if n_p > 0 and sig_p > 0:
+            exact_se = sig_p / math.sqrt(n_p)
+            se_w_sq += (float(p["difficulty"]) * exact_se) ** 2
+            se_r_sq += exact_se ** 2
     valid_maes = [float(p["calibration"]["mae_pts"]) for p in problems_out if p["calibration"].get("mae_pts") is not None]
     contest_summary = {
         **meta,
@@ -676,6 +824,14 @@ def build_problem_models(
         "weighted_score": round(weighted_total, 2),
         "max_weighted_score": max_weighted,
         "closing_potential_weighted": round(closing_pot, 2),
+        "denoised_ath_weighted": round(closing_pot, 2),
+        "denoised_ath_weighted_se": round(math.sqrt(se_w_sq), 2),
+        "denoised_ath_raw": round(denoised_raw, 2),
+        "denoised_ath_raw_se": round(math.sqrt(se_r_sq), 2),
+        "contemp_peak_weighted": round(contemp_peak_weighted, 2),
+        "contemp_peak_raw": round(contemp_peak_raw, 2),
+        "raw_historical_best_weighted": round(raw_hist_weighted, 2),
+        "raw_historical_best_raw": round(raw_hist_raw, 2),
         "model_mae_pts": round(sum(valid_maes) / len(valid_maes), 2) if valid_maes else None,
     }
     # Contest-wide team ranking (public board), non-blocking cache read + background refresh every 30s or on score change.

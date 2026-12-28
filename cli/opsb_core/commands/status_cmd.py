@@ -92,14 +92,23 @@ def run_status(args: argparse.Namespace) -> int:
     zh = payload["language"] == "zh"
     c, s, npu = payload["contest"], payload["scheduler"], payload["npu"]
     print(f"=== {c['title']} ({c['workspace']}) ===")
+    den_w = c.get("denoised_ath_weighted", c.get("closing_potential_weighted", 0.0))
+    den_se = c.get("denoised_ath_weighted_se")
+    peak_w = c.get("contemp_peak_weighted")
+    den_str = f"{den_w:.2f}±{den_se:.2f}" if isinstance(den_se, (int, float)) else f"{den_w:.2f}"
+    peak_str = f" | 尾峰: {peak_w:.2f}" if (zh and isinstance(peak_w, (int, float))) else (
+        f" | Peak: {peak_w:.2f}" if isinstance(peak_w, (int, float)) else ""
+    )
     if zh:
         print(
             f"总分: {c['weighted_score']:.2f} / {c['max_weighted_score']} (加权) | "
+            f"消噪ATH: {den_str}{peak_str} | "
             f"原始分: {c['raw_score']:.2f} / {c['max_raw_score']} | 通过算子: {c['passing_count']}/{c['problem_count']}"
         )
     else:
         print(
             f"Score: {c['weighted_score']:.2f} / {c['max_weighted_score']} (weighted) | "
+            f"Denoised ATH: {den_str}{peak_str} | "
             f"Raw: {c['raw_score']:.2f} / {c['max_raw_score']} | Passing: {c['passing_count']}/{c['problem_count']}"
         )
     npu_hosts_map = payload.get("npu_hosts") or {ssh_host: npu}
@@ -158,16 +167,29 @@ def run_history(args: argparse.Namespace) -> int:
         print(json.dumps(probs[0] if args.problem else probs, ensure_ascii=False, indent=2))
         return 0
 
+    from ..config import ensure_scheduler_path
+    ensure_scheduler_path()
+    from scheduler import receipts as receipts_mod
+
     for p in probs:
         best_s = p["best_sha"][:7] if p["best_sha"] else "—"
         chev = "^" * int(p["difficulty"])
-        print(f"=== {p['title']} [{chev}] · Current {p['current_score']:.2f} · Best {p['best_score']:.2f} ({best_s}) ===")
+        den_se = p.get("denoised_se")
+        unrep = " [unreplicated]" if p.get("unreplicated") else ""
+        ath_s = f"{p['best_score']:.2f}±{den_se:.2f}{unrep}" if isinstance(den_se, (int, float)) and p.get("sample_count") else f"{p['best_score']:.2f}"
+        print(f"=== {p['title']} [{chev}] · Current {p['current_score']:.2f} · Denoised ATH {ath_s} ({best_s}) ===")
         if p["public_times_us"] and p["public_tbest_us"]:
-            print("  Public Cases (tbest / ours):")
+            total_cases = int(p.get("judge_case_count") or 50)
+            slot_pts = 100.0 / total_cases
+            pub_n = len(p["public_tbest_us"])
+            pub_max = round(slot_pts * pub_n, 2)
+            hid_max = round(100.0 - pub_max, 2)
+            print("  Public Cases (official log_1.5 scoring):")
             for i, (ours, tb) in enumerate(zip(p["public_times_us"], p["public_tbest_us"])):
-                r = tb / ours if ours > 0 else 0.0
-                print(f"    Case #{i+1:02d}: ours={ours:6.3f} us | tbest={tb:6.3f} us | r={r:.3f} ({2*r:.2f}/2.00 pts)")
-            print(f"  Accounting: Public={p['public_pts']:.2f}/10 + Hidden={p['hidden_pts']:.2f}/90 (implied r_h={p['implied_hidden_ratio']:.3f})")
+                eff = receipts_mod.case_efficiency(ours, tb)
+                pts = receipts_mod.case_slot_points(ours, tb, total_cases=total_cases)
+                print(f"    Case #{i+1:02d}: ours={ours:6.3f} us | tbest={tb:6.3f} us | eff={eff:.3f} ({pts:.2f}/{slot_pts:.2f} pts)")
+            print(f"  Accounting: Public={p['public_pts']:.2f}/{pub_max:.0f} + Hidden={p['hidden_pts']:.2f}/{hid_max:.0f} (implied r_h={p['implied_hidden_ratio']:.3f})")
         print("  Submission Timeline:")
         for h in p["history"][:10]:
             sc_s = f"{h['score']:.2f}" if h.get("score") is not None else "—"

@@ -263,4 +263,78 @@ def test_board_refresh_team_scoped_jumps_directly_to_deep_page(tmp_path, monkeyp
     assert res["problems"]["StridedSliceGrad"]["our_rank"] == 651
     assert res["problems"]["StridedSliceGrad"]["ranking_total"] == 815
     assert len(pages_hit) <= 4
+    # Fix #1: scoped team refresh must atomically sync results/score-snapshot.json too.
+    snap_after = json.loads((tmp_path / "results" / "score-snapshot.json").read_text())
+    assert snap_after["StridedSliceGrad"]["score"] == 28.5
+    assert snap_after["StridedSliceGrad"]["live_score"] == 28.5
+    assert snap_after["StridedSliceGrad"]["rank"] == 651
+    assert snap_after["StridedSliceGrad"]["board_submission_id"] == "sid-651"
+    assert snap_after["StridedSliceGrad"]["board_refreshed_at"]
+
+
+def test_scoped_board_refresh_syncs_snapshot_and_isolates_scopes(tmp_path, monkeypatch):
+    """Fix #1: scoped refresh updates score-snapshot.json without leaking stale/other-scope entries."""
+    cid = "b" * 24
+    (tmp_path / "opsb.workspace.json").write_text(json.dumps({
+        "contest_id": cid,
+        "problems": [
+            {"title": "ActiveOp", "problem_id": "pid-a", "path": "ActiveOp"},
+            {"title": "UnrankedOp", "problem_id": "pid-u", "path": "UnrankedOp"},
+        ],
+    }))
+    ev = tmp_path / "results" / "scoring-evidence"
+    ev.mkdir(parents=True)
+    scope = {"target": ["public", cid, "", "captain", "u1"], "team_id": "tid-2", "team_name": "TeamTwo"}
+    (ev / "ranking-captain.json").write_text(json.dumps({"contest": ["public", cid], "account_id": "captain", "user_id": "u1"}))
+    (ev / "team-ranking.json").write_text(json.dumps({**scope, "contest_id": cid}))
+    # Pre-existing live-board belongs to an OLD team scope and score-snapshot contains a stale foreign problem!
+    (ev / "live-board-tbest.json").write_text(json.dumps({
+        "scope": {"target": ["public", cid, "", "captain", "u1"], "team_id": "tid-old", "team_name": "OldTeam"},
+        "problems": {"ForeignOp": {"listed": True, "our_score": 99.0}},
+    }))
+    (tmp_path / "results" / "score-snapshot.json").write_text(json.dumps({
+        "ForeignOp": {"score": 99.0, "status": "Pass", "rank": 1, "submission_id": "sid-foreign"},
+        "ActiveOp": {"score": 60.0, "status": "Pass", "rank": 80, "submission_id": "sid-old"},
+    }))
+
+    def _fake_get(_base, _cookie, path):
+        if "pid-a" in path:
+            return {
+                "pages": 1, "total": 500, "total_testcase_count": 50,
+                "testcases": [{"id": f"c{i}", "tbest": 2.0} for i in range(5)],
+                "rows": [
+                    {"user_id": "other", "score": 90.0, "rank": 1},
+                    {"user_id": "u1", "team": {"_id": "tid-2", "team_name": "TeamTwo"},
+                     "submission_id": "sid-fresh", "score": 74.95, "rank": 17, "times": [2.2] * 5},
+                ],
+            }
+        if "pid-u" in path:
+            return {
+                "pages": 1, "total": 500, "total_testcase_count": 50,
+                "testcases": [{"id": f"c{i}", "tbest": 2.0} for i in range(5)],
+                "rows": [{"user_id": "other", "score": 90.0, "rank": 1}],
+            }
+        raise AssertionError(path)
+
+    monkeypatch.setattr(ranking, "captain_session", lambda _t: ("https://judge.invalid", "sid=1"))
+    monkeypatch.setattr(ranking, "refresh_async", lambda _ws, **_kw: None)
+    monkeypatch.setattr(board, "_get_json", _fake_get)
+    res = board.refresh_board_and_recalibrate(tmp_path, force=True, recalibrate=False)
+    assert res["ok"] is True
+
+    snap = json.loads((tmp_path / "results" / "score-snapshot.json").read_text())
+    assert "ForeignOp" not in snap
+    assert snap["ActiveOp"]["listed"] is True
+    assert snap["ActiveOp"]["score"] == 74.95
+    assert snap["ActiveOp"]["live_score"] == 74.95
+    assert snap["ActiveOp"]["rank"] == 17
+    assert snap["ActiveOp"]["submission_id"] == "sid-fresh"
+    assert snap["ActiveOp"]["board_submission_id"] == "sid-fresh"
+    assert snap["ActiveOp"]["public_times_us"] == [2.2] * 5
+    assert snap["ActiveOp"]["board_refreshed_at"] == res["fetched_at"]
+    assert snap["UnrankedOp"]["listed"] is False
+    assert snap["UnrankedOp"]["status"] == "unranked"
+    assert snap["UnrankedOp"]["score"] is None
+    assert snap["UnrankedOp"]["live_score"] is None
+    assert snap["UnrankedOp"]["board_refreshed_at"] == res["fetched_at"]
 

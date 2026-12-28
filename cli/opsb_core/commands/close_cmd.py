@@ -30,13 +30,19 @@ def _print_text(doc: dict) -> None:
     print(f"Closing window: {'OPEN' if window.get('in_window') else 'closed'} "
           f"({window.get('window_min')} min before {end[:16] + 'Z' if end else 'no contest end'}, "
           f"restore x{window.get('restore_boost')})")
+    if totals.get("denoised_ath_weighted") is not None:
+        print(f"ATH summary: Live {totals.get('live_weighted', 0.0):.2f} | "
+              f"Denoised ATH {totals.get('denoised_ath_weighted', 0.0):.2f}±{totals.get('denoised_ath_weighted_se', 0.0):.2f} | "
+              f"Contemp Peak {totals.get('contemp_peak_weighted', 0.0):.2f}")
     print(f"\nNeeds restore ({totals.get('restore')}, {totals.get('restore_gap')} pts / "
           f"{totals.get('restore_weighted_gap')} weighted, {totals.get('restore_beyond_sigma')} beyond sigma):")
     for r in doc.get("restore") or []:
         flag = "CRITICAL " if r.get("critical") else ""
+        tp = r.get("take_profit_band")
+        tp_s = f"tp[{tp[0]:.2f}..{tp[1]:.2f}]" if isinstance(tp, list) and len(tp) == 2 else ""
         print(_row([r["title"], f"{flag}{r['best_sha']} {r['best_score']:.2f} -> "
                     f"{r['board_sha'] or '-'} {r['board_score']:.2f}", f"gap {r['gap']:+.2f}",
-                    f"w {r['weighted_gap']:.2f}", f"sigma {r['sigma_hat']:.2f}({r['sigma_scope']})"]))
+                    f"w {r['weighted_gap']:.2f}", f"sigma {r['sigma_hat']:.2f}({r['sigma_scope']})", tp_s]))
     print(f"\nNeeds merge into main ({totals.get('merge')}), branches only — nothing is merged here:")
     for r in doc.get("merge") or []:
         print(_row([r["title"], f"{r['best_sha']} {r['best_score']:.2f}",

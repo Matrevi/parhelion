@@ -198,4 +198,62 @@ final class DevicePoolDecodingTests: XCTestCase {
         XCTAssertEqual(outside.pillText(lang: .zh), "76.42 · 前50")
         XCTAssertEqual(outside.pillText(lang: .en), "76.42 · Top 50")
     }
+
+    func testContestSummaryAndProblemItemDecodeFourMetricAthFieldsWithLegacyFallback() throws {
+        let decoder = JSONDecoder()
+        let baseContest: [String: Any] = [
+            "workspace": "/tmp/ws", "layout": "clean-agents-first", "contest_id": "cid-1",
+            "title": "Test Contest", "team_name": "Team", "git_owner": "owner",
+            "repo_prefix": "", "npu_ssh_host": "npu", "contest_url": "https://judge.invalid",
+            "gitcode_url": "https://gitcode.com/owner", "problem_count": 10, "passing_count": 10,
+            "raw_score": 749.94, "max_raw_score": 1000, "weighted_score": 1714.58,
+            "max_weighted_score": 2300, "closing_potential_weighted": 1714.33,
+        ]
+        let legacyContest = try decoder.decode(ContestSummary.self, from: JSONSerialization.data(withJSONObject: baseContest))
+        XCTAssertNil(legacyContest.denoisedAthWeighted)
+        XCTAssertNil(legacyContest.denoisedAthWeightedSe)
+        XCTAssertNil(legacyContest.contempPeakWeighted)
+
+        let updatedContest = baseContest.merging([
+            "denoised_ath_weighted": 1714.33, "denoised_ath_weighted_se": 10.56,
+            "denoised_ath_raw": 750.36, "denoised_ath_raw_se": 4.50,
+            "contemp_peak_weighted": 1747.73, "contemp_peak_raw": 764.14,
+            "raw_historical_best_weighted": 1811.48, "raw_historical_best_raw": 794.07,
+        ], uniquingKeysWith: { _, new in new })
+        let fullContest = try decoder.decode(ContestSummary.self, from: JSONSerialization.data(withJSONObject: updatedContest))
+        XCTAssertEqual(fullContest.denoisedAthWeighted, 1714.33)
+        XCTAssertEqual(fullContest.denoisedAthWeightedSe, 10.56)
+        XCTAssertEqual(fullContest.contempPeakWeighted, 1747.73)
+        XCTAssertEqual(fullContest.rawHistoricalBestWeighted, 1811.48)
+
+        let baseProblem: [String: Any] = [
+            "title": "PadV3Grad", "slug": "padv3grad", "repo_slug": "PadV3Grad",
+            "problem_id": "pid-1", "difficulty": 3, "sdk_version": "9.1.0", "path": "PadV3Grad",
+            "status": "Pass", "current_score": 68.57, "weighted_score": 205.71, "best_score": 68.57,
+            "best_sha": "30b756cf", "leader_score": 80.0, "leader_nickname": "top1",
+            "public_pts": 7.74, "hidden_pts": 60.83, "implied_hidden_ratio": 0.6759,
+            "public_times_us": [4.0], "public_tbest_us": [3.5], "leader_times_us": [3.5],
+            "public_ratios": [0.752], "wspt_priority": 10.0, "wspt_tag": "STEADY",
+            "circuit_open": false, "pressure_12h": 0, "head_sha": "30b756cf", "head_subject": "v58",
+            "testcases": [], "history": [],
+        ]
+        let legacyProb = try decoder.decode(ProblemItem.self, from: JSONSerialization.data(withJSONObject: baseProblem))
+        XCTAssertNil(legacyProb.denoisedAth)
+        XCTAssertNil(legacyProb.unreplicated)
+
+        let updatedProb = baseProblem.merging([
+            "live_score": 68.57, "denoised_ath": 68.57, "denoised_se": 0.83,
+            "denoised_mean": 68.24, "denoised_min": 66.06, "denoised_max": 70.08,
+            "denoised_sigma": 1.44, "sample_count": 3, "unreplicated": false,
+            "contemp_peak": 70.56, "contemp_peak_sha": "88bfb23c", "raw_historical_best": 70.97,
+        ], uniquingKeysWith: { _, new in new })
+        let fullProb = try decoder.decode(ProblemItem.self, from: JSONSerialization.data(withJSONObject: updatedProb))
+        XCTAssertEqual(fullProb.liveScore, 68.57)
+        XCTAssertEqual(fullProb.denoisedAth, 68.57)
+        XCTAssertEqual(fullProb.denoisedSe, 0.83)
+        XCTAssertEqual(fullProb.sampleCount, 3)
+        XCTAssertEqual(fullProb.unreplicated, false)
+        XCTAssertEqual(fullProb.contempPeak, 70.56)
+        XCTAssertEqual(fullProb.rawHistoricalBest, 70.97)
+    }
 }

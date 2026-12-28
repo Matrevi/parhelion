@@ -44,6 +44,14 @@ struct ContestSummary: Codable {
     let weightedScore: Double
     let maxWeightedScore: Int
     let closingPotentialWeighted: Double
+    var denoisedAthWeighted: Double? = nil
+    var denoisedAthWeightedSe: Double? = nil
+    var denoisedAthRaw: Double? = nil
+    var denoisedAthRawSe: Double? = nil
+    var contempPeakWeighted: Double? = nil
+    var contempPeakRaw: Double? = nil
+    var rawHistoricalBestWeighted: Double? = nil
+    var rawHistoricalBestRaw: Double? = nil
     let modelMaePts: Double?
     /// Contest-wide team ranking from the public board (absent until first fetch).
     let teamRank: Int?
@@ -69,6 +77,14 @@ struct ContestSummary: Codable {
         case weightedScore = "weighted_score"
         case maxWeightedScore = "max_weighted_score"
         case closingPotentialWeighted = "closing_potential_weighted"
+        case denoisedAthWeighted = "denoised_ath_weighted"
+        case denoisedAthWeightedSe = "denoised_ath_weighted_se"
+        case denoisedAthRaw = "denoised_ath_raw"
+        case denoisedAthRawSe = "denoised_ath_raw_se"
+        case contempPeakWeighted = "contemp_peak_weighted"
+        case contempPeakRaw = "contemp_peak_raw"
+        case rawHistoricalBestWeighted = "raw_historical_best_weighted"
+        case rawHistoricalBestRaw = "raw_historical_best_raw"
         case modelMaePts = "model_mae_pts"
         case teamRank = "team_rank"
         case captainAccountId = "captain_account_id"
@@ -162,9 +178,21 @@ struct ProblemItem: Codable, Identifiable, Hashable {
         return boardScore.map { String(format: "%.2f", $0) } ?? "—"
     }
     let weightedScore: Double
+    var liveScore: Double? = nil
     let bestScore: Double
+    var denoisedAth: Double? = nil
+    var denoisedSe: Double? = nil
+    var denoisedMean: Double? = nil
+    var denoisedMin: Double? = nil
+    var denoisedMax: Double? = nil
+    var denoisedSigma: Double? = nil
+    var sampleCount: Int? = nil
+    var unreplicated: Bool? = nil
+    var contempPeak: Double? = nil
+    var contempPeakSha: String? = nil
     var bestEstimatedRank: Int? = nil
     let rawBestScore: Double?
+    var rawHistoricalBest: Double? = nil
     let rawBestAt: String?
     let tbestDecayGamma: Double?
     let activeSha: String?
@@ -209,9 +237,21 @@ struct ProblemItem: Codable, Identifiable, Hashable {
         case latestAt = "latest_at"
         case boardListed = "board_listed", boardScore = "board_score"
         case weightedScore = "weighted_score"
+        case liveScore = "live_score"
         case bestScore = "best_score"
+        case denoisedAth = "denoised_ath"
+        case denoisedSe = "denoised_se"
+        case denoisedMean = "denoised_mean"
+        case denoisedMin = "denoised_min"
+        case denoisedMax = "denoised_max"
+        case denoisedSigma = "denoised_sigma"
+        case sampleCount = "sample_count"
+        case unreplicated = "unreplicated"
+        case contempPeak = "contemp_peak"
+        case contempPeakSha = "contemp_peak_sha"
         case bestEstimatedRank = "best_estimated_rank"
         case rawBestScore = "raw_best_score"
+        case rawHistoricalBest = "raw_historical_best"
         case rawBestAt = "raw_best_at"
         case tbestDecayGamma = "tbest_decay_gamma"
         case activeSha = "active_sha"

@@ -82,19 +82,9 @@ def _pooled(groups: list[list[float]]) -> dict[str, Any]:
     return {"sigma": round(math.sqrt(squares / df), 3) if df else None, "df": df}
 
 
-def estimate(workspace: pathlib.Path | str) -> dict[str, Any]:
-    """``{"problems": {title: {sigma, df}}, "pooled": {sigma, df}}`` from the receipt journal."""
-    path = receipts.ledger_path(pathlib.Path(workspace))
-    try:
-        stat = path.stat()
-        key = (stat.st_size, stat.st_mtime_ns)
-    except OSError:
-        return {"problems": {}, "pooled": {"sigma": None, "df": 0}}
-    cached = _CACHE.get(str(path))
-    if cached and cached[0] == key:
-        return cached[1]
+def _estimate_from_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     by_commit: dict[tuple[str, str], list[tuple[float, float]]] = {}
-    for row in receipts.canonical(receipts.read_rows(path)):
+    for row in receipts.canonical(rows):
         if str(row.get("status") or "") != "Pass":
             continue
         score = receipts.official_score(row)
@@ -107,17 +97,29 @@ def estimate(workspace: pathlib.Path | str) -> dict[str, Any]:
     per_problem: dict[str, list[list[float]]] = {}
     for (title, _sha), points in by_commit.items():
         per_problem.setdefault(title, []).extend(clusters(points))
-    doc = {
+    return {
         "problems": {title: _pooled(groups) for title, groups in per_problem.items()},
         "pooled": _pooled([g for groups in per_problem.values() for g in groups]),
     }
+
+
+def estimate(workspace: pathlib.Path | str) -> dict[str, Any]:
+    """``{"problems": {title: {sigma, df}}, "pooled": {sigma, df}}`` from the receipt journal."""
+    path = receipts.ledger_path(pathlib.Path(workspace))
+    try:
+        stat = path.stat()
+        key = (stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        return {"problems": {}, "pooled": {"sigma": None, "df": 0}}
+    cached = _CACHE.get(str(path))
+    if cached and cached[0] == key:
+        return cached[1]
+    doc = _estimate_from_rows(receipts.read_rows(path))
     _CACHE[str(path)] = (key, doc)
     return doc
 
 
-def sigma_for(workspace: pathlib.Path | str, title: str) -> dict[str, Any] | None:
-    """``{sigma, df, scope}`` for one problem (``scope`` is ``problem`` or ``contest``), or ``None``."""
-    doc = estimate(workspace)
+def _select_sigma(doc: dict[str, Any], title: str) -> dict[str, Any] | None:
     own = doc["problems"].get(title) or {}
     if own.get("sigma") is not None and own.get("df", 0) >= MIN_DF:
         return {"sigma": own["sigma"], "df": own["df"], "scope": "problem"}
@@ -125,6 +127,16 @@ def sigma_for(workspace: pathlib.Path | str, title: str) -> dict[str, Any] | Non
     if pooled.get("sigma") is not None and pooled.get("df", 0) >= MIN_DF:
         return {"sigma": pooled["sigma"], "df": pooled["df"], "scope": "contest"}
     return None
+
+
+def sigma_from_rows(rows: list[dict[str, Any]], title: str) -> dict[str, Any] | None:
+    """Causality-safe ``sigma_for`` computed strictly from pre-filtered receipt ``rows``."""
+    return _select_sigma(_estimate_from_rows(rows), title)
+
+
+def sigma_for(workspace: pathlib.Path | str, title: str) -> dict[str, Any] | None:
+    """``{sigma, df, scope}`` for one problem (``scope`` is ``problem`` or ``contest``), or ``None``."""
+    return _select_sigma(estimate(workspace), title)
 
 
 def verdict_flips(rows: list[dict[str, Any]], title: str | None = None) -> list[dict[str, Any]]:

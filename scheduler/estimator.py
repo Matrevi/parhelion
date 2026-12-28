@@ -1,27 +1,19 @@
 """Expected Score Estimator & Non-Stationary `tbest(t)` Decay Ledger.
 
-Models the contest's time-varying harmonic efficiency objective:
-    S_p(SHA, t) = 2 * sum_{i=1..50} (tbest_i(t) / tau_i(SHA))
+Models the contest's time-varying log_1.5 efficiency objective (50 equal cases):
+    S_p(SHA, t) = sum_{i=1..N} (100/N) / (1 + ln(max(tau_i(SHA), tbest_i(t)) / tbest_i(t)) / ln(1.5))
                 = S_{p,vis}(t) (<= 10) + S_{p,hid}(t) (<= 90)
     contest_total(t) = sum_p (difficulty_p * S_p(SHA_p, t))   [max 2300]
 
-Key Non-Stationarity Invariant (`tbest(t)` Monotonic Tightening):
-  Site-wide `tbest_i(t)` tightens monotonically over wall-clock time `t`
-  (observed `gamma_p(11-10 -> 11-18) ~ 0.947..0.987`, `-0.5 to -2.5 pts` over 8 days
-  on untouched board submissions). Comparing `S_live(t_now)` directly against raw
-  historical `S(SHA*, t_0)` manufactures phantom restore gaps.
-
-  Therefore, for each problem `p`:
-    1. Match the active board submission (`score-snapshot.json` `submission_id` /
-       `submission_time` or latest `Pass` outcome) to identify `(active_sha, S_judged, t_active)`.
-    2. Compute observed post-active decay factor:
-           gamma_p = clamp(S_live(t_now) / S_judged(active_sha, t_active), 0.5, 1.0)
-    3. Identity Rule: if `candidate_sha == active_sha` (and `S_live > 0`), its
-       `contemporary_equiv_score` is identically `S_live(t_now)` (`true_restore_gain = 0.0`).
-    4. Superseded SHA Rule: for any historical draw `(s_k, t_k)` of `candidate_sha != active_sha`,
-       discount to `t_now` via `gamma_p` plus residual pre-active drift `-0.015 pts/hr`
-       strictly over `max(0, t_active - t_k)`:
-           s_contemp = max(0.0, s_k * gamma_p - 0.015 * max(0.0, (t_anchor - t_k)_hrs))
+Four-Metric Decoupled ATH Model:
+  1. `live_score` (`current_score`): official live leaderboard score right now.
+  2. `denoised_ath` (`contemporary_best_score`): true denoised strength of the champion SHA.
+     All non-probe Pass draws of each 40-char SHA are discounted to contemporary `tbest(t_now)`
+     (with the active live board submission anchored to `live_score`), then aggregated robustly:
+     `median` for `n >= 3`, `mean` for `n == 2`, raw value flagged `unreplicated=True` for `n == 1`,
+     alongside `se = sigma_p / sqrt(n)` and 95% LCB champion selection (`denoised_ath - 1.96 * se`).
+  3. `contemp_peak`: `max(S_contemp)` across non-probe Pass draws (cross-era drift removed only).
+  4. `raw_historical_best`: raw historical peak single draw (reference only; never drives decisions).
 """
 from __future__ import annotations
 
@@ -50,8 +42,65 @@ def _dev(key: str, default: str = "") -> str:
 
 
 # Measured platform constants (from results/scoring-rules.md & 8-day snapshot telemetry)
-SIGMA_HIDDEN_JITTER: float = 2.70           # pts per re-run on identical source
+SIGMA_HIDDEN_JITTER: float = 2.70           # pts per re-run on identical source (fallback)
 RESIDUAL_PRE_ACTIVE_DRIFT_HR: float = 0.015  # pts/hr residual tbest tightening over (t_active - t_cand)
+CHAMPION_LCB_Z: float = 1.96                 # 95% lower confidence bound for Winner's-Curse-free SHA selection
+FAILED_RECEIPT_STATUSES: frozenset[str] = frozenset({
+    "Wrong Answer", "Runtime Error", "Time Limit Exceeded", "Compile Error",
+    "Memory Limit Exceeded", "System Error", "Fail",
+})
+
+
+def aggregate_denoised_draws(
+    draws: list[float],
+    sigma_p: float,
+    *,
+    fail_count: int = 0,
+    lcb_z: float = CHAMPION_LCB_Z,
+) -> dict[str, Any]:
+    """Robustly aggregate contemporary-discounted Pass draws for one 40-char SHA.
+
+    - ``n >= 3``: median (resistant to fast green-valley & slow-card outliers)
+    - ``n == 2``: mean
+    - ``n == 1``: raw value with ``unreplicated=True``
+    """
+    clean = [float(x) for x in draws if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))]
+    n = len(clean)
+    sig = float(sigma_p) if isinstance(sigma_p, (int, float)) and math.isfinite(float(sigma_p)) and float(sigma_p) > 0 else SIGMA_HIDDEN_JITTER
+    if n == 0:
+        return {
+            "denoised_ath": 0.0, "sample_count": 0, "unreplicated": False,
+            "mean": 0.0, "min": 0.0, "max": 0.0, "sigma": sig, "se": 0.0,
+            "lcb": 0.0, "fail_count": max(0, int(fail_count)), "fail_rate": 0.0,
+            "selection_score": -1e9,
+        }
+    if n >= 3:
+        ath = float(statistics.median(clean))
+    elif n == 2:
+        ath = (clean[0] + clean[1]) / 2.0
+    else:
+        ath = clean[0]
+    mean_v = math.fsum(clean) / n
+    se = sig / math.sqrt(n)
+    fails = max(0, int(fail_count))
+    fail_rate = float(fails) / float(n + fails)
+    lcb = ath - lcb_z * se
+    # Penalize flaky SHAs (e.g. intermittent TLE/WA) without discarding large genuine breakthroughs.
+    sel = lcb - (2.0 * fail_rate * sig if fails > 0 else 0.0)
+    return {
+        "denoised_ath": ath,
+        "sample_count": n,
+        "unreplicated": n == 1,
+        "mean": mean_v,
+        "min": min(clean),
+        "max": max(clean),
+        "sigma": sig,
+        "se": se,
+        "lcb": lcb,
+        "fail_count": fails,
+        "fail_rate": fail_rate,
+        "selection_score": sel,
+    }
 
 # Difficulty weights (sum = 23, max contest total = 2300)
 PROBLEM_DIFFICULTY: dict[str, int] = {
@@ -145,6 +194,33 @@ class ProblemLedger:
     historical_best_sha: str | None
     true_restore_gain: float
     restore_gap: float
+    # Four-metric decoupled ATH & statistical uncertainty (defaults preserve legacy direct constructors)
+    live_score: float = 0.0
+    denoised_ath: float = 0.0
+    contemp_peak: float = 0.0
+    contemp_peak_sha: str | None = None
+    raw_historical_best: float = 0.0
+    sample_count: int = 0
+    unreplicated: bool = False
+    denoised_mean: float = 0.0
+    denoised_min: float = 0.0
+    denoised_max: float = 0.0
+    denoised_sigma: float = SIGMA_HIDDEN_JITTER
+    denoised_sigma_scope: str = "constant"
+    denoised_se: float = 0.0
+    denoised_lcb: float = 0.0
+    denoised_draws: list[float] = dataclasses.field(default_factory=list)
+    denoised_fail_count: int = 0
+
+    def __post_init__(self) -> None:
+        if self.live_score == 0.0 and self.current_score > 0.0:
+            self.live_score = self.current_score
+        if self.denoised_ath == 0.0 and self.contemporary_best_score > 0.0:
+            self.denoised_ath = self.contemporary_best_score
+        if self.contemp_peak == 0.0 and self.denoised_ath > 0.0:
+            self.contemp_peak = self.denoised_ath
+        if self.raw_historical_best == 0.0 and self.raw_historical_best_score > 0.0:
+            self.raw_historical_best = self.raw_historical_best_score
 
     @property
     def confirmed_board_zero(self) -> bool:
@@ -1296,8 +1372,14 @@ class ScoreEstimator:
         rows = self._filtered_outcomes(title, as_of=as_of)
         ref_now = as_of or datetime.datetime.now(datetime.timezone.utc)
 
-        # Collect historical passing (ts, score, row) draws grouped by canonical SHA
+        # Collect historical passing (ts, score, row) draws grouped by canonical 40-char SHA.
+        # Non-probe Pass draws drive Denoised ATH; all Pass draws remain as fallback if only probes exist.
+        from . import judge_noise, submit_intent
+
         draws_by_sha: dict[str, list[tuple[datetime.datetime | None, float, dict[str, Any]]]] = {}
+        probe_draws_by_sha: dict[str, list[tuple[datetime.datetime | None, float, dict[str, Any]]]] = {}
+        fail_counts_by_sha: dict[str, int] = {}
+        raw_best_peak: float = 0.0
         replayed_score: float = 0.0
         replayed_status: str = "no-submission"
         replayed_best = None
@@ -1309,8 +1391,16 @@ class ScoreEstimator:
             csha = r.get("canonical_sha") or r.get("sha")
             sc = receipts.official_score(r) or 0.0
             ts = _parse_iso(r.get("submitted_at") or r.get("finished_at") or r.get("queued_at"))
+            is_probe = submit_intent.receipt_intent(self.workspace, r) == "probe"
             if st == "Pass" and sc > 0 and csha:
-                draws_by_sha.setdefault(csha, []).append((ts, sc, r))
+                if sc > raw_best_peak:
+                    raw_best_peak = sc
+                if is_probe:
+                    probe_draws_by_sha.setdefault(csha, []).append((ts, sc, r))
+                else:
+                    draws_by_sha.setdefault(csha, []).append((ts, sc, r))
+            elif st in FAILED_RECEIPT_STATUSES and csha and not is_probe:
+                fail_counts_by_sha[csha] = fail_counts_by_sha.get(csha, 0) + 1
             if st == "Pass" and receipts.beat_board(r) is False:
                 continue  # judged below the board: the replayed board keeps its entry
             if board_mode == "best":
@@ -1320,6 +1410,9 @@ class ScoreEstimator:
                     replayed_best = (csha, sc, ts)
             replayed_status = st
             replayed_score = sc if st == "Pass" else 0.0
+
+        if not draws_by_sha and probe_draws_by_sha:
+            draws_by_sha = probe_draws_by_sha
 
         # Determine live vs replayed board score
         active_from_replay = None
@@ -1356,59 +1449,122 @@ class ScoreEstimator:
             gamma_p = 1.0
             anchor_ts = ref_now
 
-        # Evaluate raw & contemporary-equivalent scores across all candidate SHAs
+        # Measured per-problem noise sigma_p (causality-safe when `as_of` is supplied)
+        if as_of is None:
+            noise_info = judge_noise.sigma_for(self.workspace, title) or {}
+        else:
+            before_rows = [
+                r for r in self.outcomes
+                if (ts_r := _parse_iso(r.get("submitted_at") or r.get("finished_at") or r.get("queued_at"))) is not None
+                and ts_r < as_of
+            ]
+            noise_info = judge_noise.sigma_from_rows(before_rows, title) or {}
+        if noise_info.get("sigma") is not None:
+            sigma_p = float(noise_info["sigma"])
+            sigma_scope = str(noise_info.get("scope") or "problem")
+        else:
+            sigma_p = SIGMA_HIDDEN_JITTER
+            sigma_scope = "constant"
+
+        # Active board submission ID (used to anchor that exact live draw to `live_score`)
+        active_live_sid = (
+            str((self.snapshot.get(title) or {}).get("submission_id") or "").strip()
+            if (as_of is None and override_board_score is None and current_score > 0.0)
+            else ""
+        )
+
+        # Evaluate four decoupled metrics across all candidate SHAs:
+        #   1) live_score (current_score)
+        #   2) denoised_ath (robust per-SHA aggregation, selected by 95% LCB + reliability)
+        #   3) contemp_peak (problem-wide max contemporary-discounted draw)
+        #   4) raw_historical_best (raw max historical draw, reference only)
         best_sha: str | None = None
-        raw_best_peak: float = 0.0
-        best_contemp_peak: float = -1.0
+        best_stats: dict[str, Any] | None = None
+        best_sel_key: tuple[float, float, float, int] | None = None
+        contemp_peak: float = 0.0
+        contemp_peak_sha: str | None = None
         contemp_draws_map: dict[str, list[float]] = {}
 
         disc_ctx = self._discount_context(title, rows, as_of=as_of) if draws_by_sha else None
         if draws_by_sha:
             for sha_k, sha_draws in draws_by_sha.items():
-                raw_mx = max(s for _, s, _ in sha_draws)
-                if raw_mx > raw_best_peak:
-                    raw_best_peak = raw_mx
-
-                discounted = [
-                    self.discount_receipt(title, r_k, gamma_p, anchor_ts, as_of=as_of, ctx=disc_ctx)
-                    for _, _, r_k in sha_draws
-                ]
+                discounted: list[float] = []
+                for _, _, r_k in sha_draws:
+                    r_sid = str(r_k.get("submission_id") or "").strip()
+                    if active_live_sid and r_sid == active_live_sid:
+                        d_val = float(current_score)
+                    else:
+                        d_val = self.discount_receipt(title, r_k, gamma_p, anchor_ts, as_of=as_of, ctx=disc_ctx)
+                    discounted.append(d_val)
                 contemp_draws_map[sha_k] = discounted
                 sha_peak_c = max(discounted)
-                if best_sha is None or sha_peak_c > best_contemp_peak + 1e-6 or (
-                    abs(sha_peak_c - best_contemp_peak) <= 1e-6 and sha_k == active_sha
+                if sha_peak_c > contemp_peak + 1e-6 or (
+                    abs(sha_peak_c - contemp_peak) <= 1e-6 and sha_k == active_sha
                 ):
-                    best_contemp_peak = sha_peak_c
-                    best_sha = sha_k
+                    contemp_peak = sha_peak_c
+                    contemp_peak_sha = sha_k
 
-        if best_sha is not None and best_sha in contemp_draws_map:
-            # Identity Rule: if best_sha IS the active board SHA (in live mode), its contemporary
-            # equivalent score is identically S_live(t_now) (true_restore_gain = 0.0).
-            if as_of is None and override_board_score is None and best_sha == active_sha and current_score > 0.0:
-                contemp_best_score = current_score
-            else:
-                contemp_best_score = float(statistics.median(contemp_draws_map[best_sha]))
+                stats_k = aggregate_denoised_draws(
+                    discounted, sigma_p, fail_count=fail_counts_by_sha.get(sha_k, 0)
+                )
+                # Winner's-Curse-free champion selection: 95% LCB (with flaky-SHA penalty),
+                # breaking ties by lower failure rate, higher denoised ATH, then active board SHA.
+                sel_key = (
+                    round(stats_k["selection_score"], 6),
+                    round(-stats_k["fail_rate"], 6),
+                    round(stats_k["denoised_ath"], 6),
+                    1 if sha_k == active_sha else 0,
+                )
+                if best_sel_key is None or sel_key > best_sel_key:
+                    best_sel_key = sel_key
+                    best_sha = sha_k
+                    best_stats = stats_k
+
+        # Never clobber multi-draw denoised ATH with single-draw live jitter (Identity Rule removed).
+        # Only fall back to `current_score` if no receipt draws exist for the live board entry.
+        if best_sha is not None and best_stats is not None:
+            denoised_ath = float(best_stats["denoised_ath"])
+            best_draws = [round(x, 2) for x in contemp_draws_map.get(best_sha, [])]
+        elif current_score > 0.0:
+            denoised_ath = float(current_score)
+            best_sha = active_sha
+            best_draws = [round(current_score, 2)]
+            best_stats = aggregate_denoised_draws([current_score], sigma_p, fail_count=0)
+            if current_score > contemp_peak:
+                contemp_peak = float(current_score)
+                contemp_peak_sha = active_sha
         else:
-            contemp_best_score = current_score if current_score > 0.0 else 0.0
+            denoised_ath = 0.0
+            best_draws = []
+            best_stats = aggregate_denoised_draws([], sigma_p, fail_count=0)
 
         if best_sha is None and as_of is None and title in VERIFIED_BEST_FALLBACK:
             fb_sha, fb_sc = VERIFIED_BEST_FALLBACK[title]
             if (self.workspace / "results" / title / fb_sha / "result.json").is_file():
                 best_sha = fb_sha
                 raw_best_peak = max(raw_best_peak, fb_sc)
-                if fb_sha == active_sha and current_score > 0.0:
-                    contemp_best_score = current_score
-                else:
-                    contemp_best_score = round(fb_sc * gamma_p, 2)
+                fb_contemp = float(current_score) if (fb_sha == active_sha and current_score > 0.0) else round(fb_sc * gamma_p, 2)
+                denoised_ath = fb_contemp
+                best_draws = [round(fb_contemp, 2)]
+                best_stats = aggregate_denoised_draws([fb_contemp], sigma_p, fail_count=0)
+                if fb_contemp > contemp_peak:
+                    contemp_peak = fb_contemp
+                    contemp_peak_sha = fb_sha
 
+        # If live board carries an unlogged submission (no receipt in journal) beating all logged SHAs:
         if current_score > raw_best_peak:
             raw_best_peak = current_score
-        if current_score > contemp_best_score:
-            contemp_best_score = current_score
+        if current_score > contemp_peak:
+            contemp_peak = current_score
             if active_sha:
-                best_sha = active_sha
+                contemp_peak_sha = active_sha
+        if current_score > 0.0 and active_sha is None and current_score > denoised_ath and not draws_by_sha:
+            denoised_ath = current_score
+            best_draws = [round(current_score, 2)]
+            best_stats = aggregate_denoised_draws([current_score], sigma_p, fail_count=0)
 
-        contemp_best_score = round(contemp_best_score, 2)
+        contemp_best_score = round(denoised_ath, 2)
+        contemp_peak_rounded = round(max(contemp_peak, contemp_best_score), 2)
         raw_best_peak = round(raw_best_peak, 2)
         true_restore_gain = (
             0.0
@@ -1416,27 +1572,31 @@ class ScoreEstimator:
             else round(max(0.0, contemp_best_score - current_score), 2)
         )
 
-        # Decompose public vs hidden score
+        # Decompose public vs hidden score using official `log_1.5` formula (scheduler.receipts).
         pub_tbest = self.public_tbest.get(title, [4.0] * 5)
         snap_times = ((self.snapshot.get(title) or {}).get("public_times_us")
                       if as_of is None and active_from_replay is None else None)
+        total_cases = int(disc_ctx["total_cases"]) if disc_ctx else 50
         public_r_list: list[float] = []
         if current_score > 0 and isinstance(snap_times, list) and len(snap_times) == 5:
-            for b_us, t_us in zip(pub_tbest, snap_times):
-                r_i = min(1.0, float(b_us) / float(t_us)) if t_us and t_us > 0 else 0.0
-                public_r_list.append(round(r_i, 4))
-            public_score = round(2.0 * sum(public_r_list), 2)
-            hidden_score = round(max(0.0, current_score - public_score), 2)
+            bd = receipts.public_hidden_breakdown(
+                current_score, snap_times, pub_tbest[:5], total_cases=total_cases, public_case_count=5
+            )
+            public_score = bd["public_pts"]
+            hidden_score = bd["hidden_pts"]
+            public_r_list = bd["public_r_list"]
+            implied_hidden_r = bd["implied_hidden_r"]
         elif current_score > 0:
             public_score = round(min(9.0, current_score * 0.13), 2)
             hidden_score = round(max(0.0, current_score - public_score), 2)
             public_r_list = [round(public_score / 10.0, 4)] * 5
+            implied_hidden_r = round(hidden_score / 90.0, 4) if hidden_score > 0 else 0.0
         else:
             public_score = 0.0
             hidden_score = 0.0
             public_r_list = [0.0] * 5
+            implied_hidden_r = 0.0
 
-        implied_hidden_r = round(hidden_score / 90.0, 4) if hidden_score > 0 else 0.0
         target_score = round(current_score + 20.0 if current_score >= 40.0 else 60.0, 1)
 
         effective_ceiling = max(top1, contemp_best_score, current_score)
@@ -1469,10 +1629,62 @@ class ScoreEstimator:
             historical_best_sha=best_sha,
             true_restore_gain=true_restore_gain,
             restore_gap=true_restore_gain,
+            live_score=round(current_score, 2),
+            denoised_ath=contemp_best_score,
+            contemp_peak=contemp_peak_rounded,
+            contemp_peak_sha=contemp_peak_sha,
+            raw_historical_best=raw_best_peak,
+            sample_count=int(best_stats["sample_count"]),
+            unreplicated=bool(best_stats["unreplicated"]),
+            denoised_mean=round(float(best_stats["mean"]), 2),
+            denoised_min=round(float(best_stats["min"]), 2),
+            denoised_max=round(float(best_stats["max"]), 2),
+            denoised_sigma=round(float(best_stats["sigma"]), 3),
+            denoised_sigma_scope=sigma_scope,
+            denoised_se=round(float(best_stats["se"]), 2),
+            denoised_lcb=round(float(best_stats["lcb"]), 2),
+            denoised_draws=best_draws,
+            denoised_fail_count=int(best_stats["fail_count"]),
         )
         if cache_key is not None:
             self._ledger_cache[cache_key] = ledger
         return ledger
+
+    def get_contest_ath_summary(self, as_of: datetime.datetime | None = None) -> dict[str, Any]:
+        """Aggregate four-metric ATH totals and combined SE ``sqrt(sum((w_p * se_p)^2))`` across all problems."""
+        w_live = w_den = w_peak = w_raw = 0.0
+        r_live = r_den = r_peak = r_raw = 0.0
+        se_w_sq = se_r_sq = 0.0
+        per_problem: dict[str, dict[str, Any]] = {}
+        for title in sorted(self.problems_meta):
+            ledger = self.get_problem_ledger(title, as_of=as_of)
+            w = float(ledger.difficulty)
+            w_live += w * ledger.live_score
+            r_live += ledger.live_score
+            w_den += w * ledger.denoised_ath
+            r_den += ledger.denoised_ath
+            w_peak += w * ledger.contemp_peak
+            r_peak += ledger.contemp_peak
+            w_raw += w * ledger.raw_historical_best
+            r_raw += ledger.raw_historical_best
+            if ledger.sample_count > 0:
+                exact_se = ledger.denoised_sigma / math.sqrt(ledger.sample_count)
+                se_w_sq += (w * exact_se) ** 2
+                se_r_sq += exact_se ** 2
+            per_problem[title] = ledger.to_dict()
+        return {
+            "live_weighted": round(w_live, 2),
+            "live_raw": round(r_live, 2),
+            "denoised_ath_weighted": round(w_den, 2),
+            "denoised_ath_weighted_se": round(math.sqrt(se_w_sq), 2),
+            "denoised_ath_raw": round(r_den, 2),
+            "denoised_ath_raw_se": round(math.sqrt(se_r_sq), 2),
+            "contemp_peak_weighted": round(w_peak, 2),
+            "contemp_peak_raw": round(r_peak, 2),
+            "raw_historical_best_weighted": round(w_raw, 2),
+            "raw_historical_best_raw": round(r_raw, 2),
+            "problems": per_problem,
+        }
 
     def _case_bench_groups(self, title: str, sha: str | None,
                            as_of: datetime.datetime | None = None) -> dict[str, list[dict[str, Any]]]:

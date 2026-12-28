@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import pathlib
 import re
 from typing import Any
@@ -175,21 +176,58 @@ def sweep(workspace: pathlib.Path | str, estimator: Any, *, now: datetime.dateti
     merge: list[dict[str, Any]] = []
     tag: list[dict[str, Any]] = []
     problems: list[dict[str, Any]] = []
+    live_weighted = 0.0
+    denoised_ath_weighted = 0.0
+    contemp_peak_weighted = 0.0
+    raw_hist_weighted = 0.0
+    se_w_sq = 0.0
     for title in sorted(estimator.problems_meta):
         meta = estimator.problems_meta.get(title) or {}
         mode = _mode(meta)
-        ledger = estimator.get_problem_ledger(title, as_of=as_of)
-        best_sha = str(ledger.historical_best_sha or "")
-        best_score = round(float(ledger.raw_historical_best_score or 0.0), 2)
-        board_score = round(float(ledger.current_score or 0.0), 2)
-        gap = round(best_score - board_score, 2) if best_sha else 0.0
         live = snapshot.get(title) if isinstance(snapshot.get(title), dict) else {}
+        use_live_ledger = (
+            now is None
+            and (end is None or ref <= _utc(end))
+            and mode == "latest"
+            and isinstance(live.get("score"), (int, float))
+        )
+        ledger = estimator.get_problem_ledger(title, as_of=None if use_live_ledger else as_of)
+        best_sha = str(ledger.historical_best_sha or "")
+        denoised_ath = round(float(ledger.denoised_ath or ledger.contemporary_best_score or 0.0), 2)
+        contemp_peak = round(float(ledger.contemp_peak or denoised_ath), 2)
+        raw_best = round(float(ledger.raw_historical_best or ledger.raw_historical_best_score or 0.0), 2)
+        best_score = denoised_ath
+        board_score = round(float(ledger.current_score or 0.0), 2)
+        gap = round(denoised_ath - board_score, 2) if best_sha else 0.0
         sigma, scope, df = _sigma(ws, title)
+        tp_low = round(max(0.0, denoised_ath - 0.5 * sigma), 2) if best_sha else 0.0
+        tp_high = round(max(denoised_ath, min(contemp_peak, denoised_ath + 0.5 * sigma)), 2) if best_sha else 0.0
+        board_sha7 = _sha7(ledger.active_board_sha)
+        best_sha7 = _sha7(best_sha)
+        same_sha = bool(best_sha7 and board_sha7 and best_sha7 == board_sha7)
+        failed = str(ledger.board_status or "") in FAILED_STATUS
+        in_take_profit = bool(best_sha and board_score > 0 and not failed and board_score >= tp_low)
+
+        w = float(ledger.difficulty)
+        live_weighted += w * board_score
+        denoised_ath_weighted += w * denoised_ath
+        contemp_peak_weighted += w * contemp_peak
+        raw_hist_weighted += w * raw_best
+        if ledger.sample_count > 0:
+            exact_se = float(ledger.denoised_sigma or sigma) / math.sqrt(int(ledger.sample_count))
+            se_w_sq += (w * exact_se) ** 2
+
         row: dict[str, Any] = {
-            "title": title, "mode": mode, "best_sha": _sha7(best_sha), "best_score": best_score,
-            "board_sha": _sha7(ledger.active_board_sha), "board_score": board_score,
+            "title": title, "mode": mode, "best_sha": best_sha7, "best_score": best_score,
+            "denoised_ath": denoised_ath, "denoised_se": round(float(ledger.denoised_se or 0.0), 2),
+            "sample_count": int(ledger.sample_count), "unreplicated": bool(ledger.unreplicated),
+            "contemp_peak": contemp_peak, "raw_historical_best": raw_best,
+            "take_profit_low": tp_low, "take_profit_high": tp_high,
+            "take_profit_band": [tp_low, tp_high], "in_take_profit": in_take_profit,
+            "same_sha": same_sha,
+            "board_sha": board_sha7, "board_score": board_score,
             "board_status": str(ledger.board_status or ""), "gap": gap,
-            "weighted_gap": round(float(ledger.difficulty) * max(0.0, gap), 2),
+            "weighted_gap": round(w * max(0.0, gap), 2),
             "live_score": round(float(live["score"]), 2) if isinstance(live.get("score"), (int, float)) else None,
             "sigma_hat": round(sigma, 2), "sigma_scope": scope, "sigma_df": df,
         }
@@ -198,19 +236,20 @@ def sweep(workspace: pathlib.Path | str, estimator: Any, *, now: datetime.dateti
         row["branches"] = facts["branches"]
         if facts["git_error"]:
             row["git_error"] = facts["git_error"]
-        failed = row["board_status"] in FAILED_STATUS
-        if mode == "latest" and best_sha and (row["board_score"] <= 0 or failed or gap > min_gap):
+        needs_sha_restore = (not same_sha) and (gap > min_gap)
+        needs_slow_card_reroll = same_sha and (gap > max(min_gap, 0.5 * sigma))
+        if mode == "latest" and best_sha and (row["board_score"] <= 0 or failed or needs_sha_restore or needs_slow_card_reroll):
             restore.append({**row, "critical": row["board_score"] <= 0 or failed,
                             "beyond_sigma": gap > sigma})
-        if best_sha and "main" not in facts["branches"] and not row["main_sha"].startswith(_sha7(best_sha)):
-            merge.append({"title": title, "best_sha": _sha7(best_sha), "best_score": best_score,
+        if best_sha and "main" not in facts["branches"] and not row["main_sha"].startswith(best_sha7):
+            merge.append({"title": title, "best_sha": best_sha7, "best_score": best_score,
                           "main_sha": row["main_sha"], "branches": facts["branches"],
                           "git_error": facts["git_error"]})
         tags = facts["tag"]
         if best_sha and not _tag_matches(tags.get("tag_on_best") or "", best_score, best_sha):
-            tag.append({"title": title, "best_sha": _sha7(best_sha), "best_score": best_score,
+            tag.append({"title": title, "best_sha": best_sha7, "best_score": best_score,
                         "tag": tags.get("tag") or "", "tag_sha": tags.get("tag_sha") or "",
-                        "target": f"best/{best_score:.2f}-{_sha7(best_sha)}"})
+                        "target": f"best/{best_score:.2f}-{best_sha7}"})
         problems.append(row)
 
     restore.sort(key=lambda r: (0 if r["critical"] else 1, -r["weighted_gap"], r["title"]))
@@ -224,6 +263,11 @@ def sweep(workspace: pathlib.Path | str, estimator: Any, *, now: datetime.dateti
             "restore_weighted_gap": round(sum(r["weighted_gap"] for r in restore), 2),
             "restore_beyond_sigma": sum(1 for r in restore if r["beyond_sigma"]),
             "merge": len(merge), "tag": len(tag),
+            "live_weighted": round(live_weighted, 2),
+            "denoised_ath_weighted": round(denoised_ath_weighted, 2),
+            "denoised_ath_weighted_se": round(math.sqrt(se_w_sq), 2),
+            "contemp_peak_weighted": round(contemp_peak_weighted, 2),
+            "raw_historical_best_weighted": round(raw_hist_weighted, 2),
         },
     }
 

@@ -263,6 +263,49 @@ def case_points(time_us: float | None, tbest_us: float | None) -> float:
     return 100.0 / (1.0 + math.log(max(time_us, tbest_us) / tbest_us) / math.log(1.5))
 
 
+def case_efficiency(time_us: float | None, tbest_us: float | None) -> float:
+    """Official ``log_1.5`` normalized efficiency in ``[0, 1]`` for one case."""
+    return case_points(time_us, tbest_us) / 100.0
+
+
+def case_slot_points(time_us: float | None, tbest_us: float | None, total_cases: int = 50) -> float:
+    """Contribution of one case to a 100-point problem score (``s_i = (100/N) / (1 + ln(t/b)/ln 1.5)``)."""
+    if total_cases <= 0:
+        return 0.0
+    return case_points(time_us, tbest_us) / float(total_cases)
+
+
+def public_hidden_breakdown(
+    total_score: float,
+    public_times_us: list[float | None] | tuple[float | None, ...],
+    public_tbest_us: list[float | None] | tuple[float | None, ...],
+    *,
+    total_cases: int = 50,
+    public_case_count: int | None = None,
+) -> dict[str, Any]:
+    """Decompose a problem score into ``Pub`` / ``Hid`` using the official ``log_1.5`` formula."""
+    eff_list: list[float] = []
+    pts_list: list[float] = []
+    if total_cases > 0:
+        for t_us, b_us in zip(public_times_us, public_tbest_us):
+            eff = case_efficiency(t_us, b_us)
+            eff_list.append(round(eff, 4))
+            pts_list.append(case_slot_points(t_us, b_us, total_cases))
+    public_pts = round(math.fsum(pts_list), 2) if pts_list else 0.0
+    hidden_pts = round(max(0.0, float(total_score) - public_pts), 2) if total_score > 0 else 0.0
+    pub_n = int(public_case_count) if public_case_count is not None else len(pts_list)
+    slot_max = (100.0 / float(total_cases)) if total_cases > 0 else 0.0
+    hidden_max = max(0.0, 100.0 - slot_max * pub_n)
+    implied_hidden_r = round(hidden_pts / hidden_max, 4) if (hidden_pts > 0 and hidden_max > 0) else 0.0
+    return {
+        "public_pts": public_pts,
+        "hidden_pts": hidden_pts,
+        "implied_hidden_r": implied_hidden_r,
+        "public_r_list": eff_list,
+        "public_case_pts": [round(v, 3) for v in pts_list],
+    }
+
+
 def judge_score(times: dict[str, float | None], tbest: dict[str, float | None]) -> float | None:
     """Mean points over every roster case; a case without tbest scores 0 (judge_score_fetch.replay)."""
     if not tbest:

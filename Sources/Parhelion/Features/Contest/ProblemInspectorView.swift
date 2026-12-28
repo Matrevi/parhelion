@@ -218,10 +218,10 @@ struct ProblemInspectorView: View {
         SurfaceCard(padding: 11) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(lang.tr("公开测例耗时对标 (tbest / 本队)", "PUBLIC CASES · OURS vs TBEST"))
+                    Text(lang.tr("公开测例耗时对标 (log₁.₅ 官方口径)", "PUBLIC CASES · OFFICIAL log₁.₅"))
                         .font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
                     Spacer()
-                    Text("r = tbest / ours").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                    Text("1 / (1 + ln(t/tbest)/ln1.5)").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                 }
                 if problem.publicTbestUs.isEmpty {
                     Text(lang.tr("暂无公开测例耗时数据", "No public timings recorded."))
@@ -230,7 +230,11 @@ struct ProblemInspectorView: View {
                     ForEach(0..<problem.publicTbestUs.count, id: \.self) { i in
                         let tb = problem.publicTbestUs[i]
                         let ours = i < problem.publicTimesUs.count ? problem.publicTimesUs[i] : nil
-                        let r = (ours != nil && ours! > 0) ? min(1.0, tb / ours!) : 0.0
+                        let r: Double = {
+                            if i < problem.publicRatios.count { return problem.publicRatios[i] }
+                            guard let t = ours, t > 0, tb > 0 else { return 0.0 }
+                            return 1.0 / (1.0 + log(max(t, tb) / tb) / log(1.5))
+                        }()
                         ratioBar(index: i + 1, tbest: tb, ours: ours, ratio: r)
                     }
                 }

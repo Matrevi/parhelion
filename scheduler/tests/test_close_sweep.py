@@ -92,10 +92,12 @@ def test_a_latest_board_below_its_own_best_lists_one_restore(tmp_path: pathlib.P
     doc = _sweep(ws)
     assert [r["title"] for r in doc["restore"]] == [TITLE]
     row = doc["restore"][0]
-    assert (row["best_sha"], row["best_score"]) == (best[:7], 60.0)
+    # 24h drift (-0.015 pts/hr * 24h = -0.36) discounts 60.0 -> 59.64 contemporary denoised ATH.
+    assert (row["best_sha"], row["best_score"]) == (best[:7], 59.64)
+    assert row["denoised_ath"] == 59.64 and row["raw_historical_best"] == 60.0
     assert (row["board_sha"], row["board_score"]) == (board_sha[:7], 55.0)
-    assert row["gap"] == 5.0 and row["weighted_gap"] == 15.0 and row["critical"] is False
-    assert doc["totals"]["restore"] == 1 and doc["totals"]["restore_gap"] == 5.0
+    assert row["gap"] == 4.64 and row["weighted_gap"] == 13.92 and row["critical"] is False
+    assert doc["totals"]["restore"] == 1 and doc["totals"]["restore_gap"] == 4.64
     assert row["mode"] == "latest" and row["sigma_scope"] == "constant"
     assert row["sigma_hat"] == pytest.approx(close_sweep.DEFAULT_SIGMA, abs=0.01)
 
@@ -111,9 +113,11 @@ def test_a_best_board_never_lists_a_restore(tmp_path: pathlib.Path) -> None:
 
 def test_a_zero_or_failed_board_is_a_critical_restore(tmp_path: pathlib.Path) -> None:
     ws, _, _, _ = _workspace(tmp_path / "zero", board=("Wrong Answer", 0.0))
-    row = _sweep(ws)["restore"][0]
+    pin = datetime.datetime(2026, 11, 21, 0, 1, tzinfo=UTC)
+    doc = _sweep(ws, now=pin)
+    row = doc["restore"][0]
     assert row["critical"] is True and row["board_score"] == 0.0
-    assert _sweep(ws)["totals"]["restore_gap"] == 60.0
+    assert doc["totals"]["restore_gap"] == 59.64
 
 
 def test_the_board_is_replayed_as_of_the_contest_end(tmp_path: pathlib.Path) -> None:
@@ -122,7 +126,7 @@ def test_the_board_is_replayed_as_of_the_contest_end(tmp_path: pathlib.Path) -> 
             "submitted_at": "2026-11-25T00:00:00Z", "queued_at": "2026-11-25T00:00:00Z"}
     ws, _, _, _ = _workspace(tmp_path, extra=[late])
     at_close = _sweep(ws, contest_end="2026-11-22T00:00:00+00:00")
-    assert at_close["restore"] and at_close["restore"][0]["gap"] == 5.0
+    assert at_close["restore"] and at_close["restore"][0]["gap"] == 4.64
     now = _sweep(ws)
     assert now["restore"] == []  # the 70.0 draw closed the gap after the contest
 
@@ -134,7 +138,7 @@ def test_merge_lists_the_branch_and_never_merges(tmp_path: pathlib.Path) -> None
     row = doc["merge"][0]
     assert row["best_sha"] == best[:7] and row["main_sha"] == board_sha[:7]
     assert row["branches"] == ["race"]
-    assert row["best_score"] == 60.0
+    assert row["best_score"] == 59.64
 
 
 def test_a_best_sha_on_main_is_not_listed_for_merge(tmp_path: pathlib.Path) -> None:
@@ -150,11 +154,85 @@ def test_a_stale_best_tag_is_listed_and_a_matching_one_is_not(tmp_path: pathlib.
     doc = _sweep(stale)
     assert [r["title"] for r in doc["tag"]] == [TITLE]
     assert doc["tag"][0]["tag"] == "42.00-0000000"
-    assert doc["tag"][0]["target"].startswith("best/60.00-")
+    assert doc["tag"][0]["target"].startswith("best/59.64-")
     ws, best, _, _ = _workspace(tmp_path / "fresh")
-    _git(ws / WORK_PREFIX / TITLE, "tag", "-f", f"best/60.00-{best[:7]}", best)
+    _git(ws / WORK_PREFIX / TITLE, "tag", "-f", f"best/59.64-{best[:7]}", best)
     assert _sweep(ws)["tag"] == []
     assert _sweep(ws)["totals"]["tag"] == 0
+
+
+def test_close_sweep_ignores_cross_era_raw_peak_and_computes_take_profit_band(tmp_path: pathlib.Path) -> None:
+    """Fix #5: stale cross-era raw peak must not produce a phantom restore gap."""
+    ws = tmp_path / "ws"
+    repo, old_sha, live_sha = _repo(ws, on_branch=False)
+    results = ws / "results"
+    (results / TITLE).mkdir(parents=True)
+    (results / "scoring-evidence").mkdir(parents=True)
+    (results / TITLE / ".judge-rule.json").write_text(json.dumps({"ranking_submission_mode": "latest"}))
+    rows = [
+        # Stale cross-era high raw peak (78.0) under looser old tbest=5.0 -> discounts well below 70.0 under tbest=3.5
+        {"title": TITLE, "sha": old_sha, "status": "Pass", "score": 78.0, "submission_id": "s-old",
+         "submitted_at": "2026-11-20T00:00:00Z", "queued_at": "2026-11-20T00:00:00Z",
+         "public_tbest_us": [5.0] * 5, "public_times_us": [5.5] * 5},
+        # Contemporary champion SHA with 3 replicated draws: [72.0, 68.0, 70.0] -> median 70.0, peak 72.0
+        {"title": TITLE, "sha": live_sha, "status": "Pass", "score": 72.0, "submission_id": "s-c1",
+         "submitted_at": "2026-12-06T00:00:00Z", "queued_at": "2026-12-06T00:00:00Z",
+         "public_tbest_us": [3.5] * 5, "public_times_us": [4.0] * 5},
+        {"title": TITLE, "sha": live_sha, "status": "Pass", "score": 68.0, "submission_id": "s-c2",
+         "submitted_at": "2026-12-06T00:20:00Z", "queued_at": "2026-12-06T00:20:00Z",
+         "public_tbest_us": [3.5] * 5, "public_times_us": [4.1] * 5},
+        {"title": TITLE, "sha": live_sha, "status": "Pass", "score": 70.0, "submission_id": "s-c3",
+         "submitted_at": "2026-12-06T00:40:00Z", "queued_at": "2026-12-06T00:40:00Z",
+         "public_tbest_us": [3.5] * 5, "public_times_us": [4.05] * 5},
+    ]
+    (results / "submit-queue-outcome.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    (results / "submit-queue.jsonl").write_text("", encoding="utf-8")
+    (results / "score-snapshot.json").write_text(json.dumps({
+        TITLE: {"status": "Pass", "score": 70.0, "submission_id": "s-c3", "public_times_us": [4.05] * 5}
+    }))
+    (results / "scoring-evidence" / "live-board-tbest.json").write_text(json.dumps({
+        "schema_version": 1, "fetched_at": "2026-12-06T01:00:00Z",
+        "problems": {TITLE: {"listed": True, "our_score": 70.0, "our_status": "Pass",
+                             "board_submission_id": "s-c3", "tbest": [3.5] * 5, "total_testcase_count": 50}},
+    }))
+    (ws / WORK_PREFIX / "problems.json").write_text(
+        json.dumps([{"title": TITLE, "slug": TITLE.lower(), "path": f"{WORK_PREFIX}/{TITLE}", "difficulty": 3}]))
+
+    doc = close_sweep.sweep(ws, ScoreEstimator(ws),
+                            config={"contest_end": None, "window_min": 90.0, "restore_boost": 3.0, "restore_min_gap": 0.0})
+    assert doc["restore"] == []
+    row = doc["problems"][0]
+    assert row["best_sha"] == live_sha[:7]
+    assert row["raw_historical_best"] == 78.0
+    assert row["denoised_ath"] == pytest.approx(70.0, abs=0.05)
+    assert row["contemp_peak"] == pytest.approx(72.0, abs=0.05)
+    assert row["gap"] == pytest.approx(0.0, abs=0.05)
+    assert row["in_take_profit"] is True
+    assert row["take_profit_band"][0] < row["denoised_ath"] <= row["take_profit_band"][1] <= row["contemp_peak"]
+    assert doc["totals"]["denoised_ath_weighted"] == pytest.approx(210.0, abs=0.15)
+    assert doc["totals"]["raw_historical_best_weighted"] == pytest.approx(234.0, abs=0.05)
+
+    # If a new submission of the same champion SHA lands on a slow card (> 0.5*sigma below denoised_ath), restore triggers!
+    rows.append({
+        "title": TITLE, "sha": live_sha, "status": "Pass", "score": 65.0, "submission_id": "s-c4",
+        "submitted_at": "2026-12-06T01:00:00Z", "queued_at": "2026-12-06T01:00:00Z",
+        "public_tbest_us": [3.5] * 5, "public_times_us": [4.3] * 5,
+    })
+    (results / "submit-queue-outcome.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    (results / "score-snapshot.json").write_text(json.dumps({
+        TITLE: {"status": "Pass", "score": 65.0, "submission_id": "s-c4", "public_times_us": [4.3] * 5}
+    }))
+    (results / "scoring-evidence" / "live-board-tbest.json").write_text(json.dumps({
+        "schema_version": 1, "fetched_at": "2026-12-06T01:05:00Z",
+        "problems": {TITLE: {"listed": True, "our_score": 65.0, "our_status": "Pass",
+                             "board_submission_id": "s-c4", "tbest": [3.5] * 5, "total_testcase_count": 50}},
+    }))
+    slow_doc = close_sweep.sweep(ws, ScoreEstimator(ws),
+                                 config={"contest_end": None, "window_min": 90.0, "restore_boost": 3.0, "restore_min_gap": 0.0})
+    assert [r["title"] for r in slow_doc["restore"]] == [TITLE]
+    assert slow_doc["restore"][0]["in_take_profit"] is False
+    assert slow_doc["restore"][0]["same_sha"] is True
+    assert slow_doc["restore"][0]["gap"] > 0.5 * slow_doc["restore"][0]["sigma_hat"]
 
 
 # ---------------------------------------------------------------- the closing window

@@ -74,7 +74,7 @@ def test_the_close_view_serves_every_problem_to_the_orchestrator_and_one_to_a_wo
     seen = tool_report({"view": "close"}, ws)
     assert seen["view"] == "close" and len(seen["problems"]) == 2
     assert [r[0] for r in seen["restore"]] == [TITLE, other]
-    assert seen["totals"]["restore"] == 2 and seen["totals"]["restore_gap"] == 10.0
+    assert seen["totals"]["restore"] == 2 and seen["totals"]["restore_gap"] == 9.28
     assert seen["columns"][0] == "title" and "sigma_hat" in seen["columns"]
 
     _bind_worker(ws, "dee-w1", TITLE)
@@ -152,7 +152,7 @@ def test_opsb_close_sweep_json_reports_the_three_lists(tmp_path: pathlib.Path) -
     assert proc.returncode == 0, proc.stderr
     doc = json.loads(proc.stdout)
     assert doc["totals"]["restore"] == 1 and doc["restore"][0]["best_sha"] == best[:7]
-    assert doc["restore"][0]["gap"] == 5.0 and doc["closing"]["restore_boost"] == 3.0
+    assert doc["restore"][0]["gap"] == 4.64 and doc["closing"]["restore_boost"] == 3.0
     assert (ws / "results" / "submit-queue.jsonl").read_text() == before  # no --enqueue, no write
     assert not (home / "workspaces").exists() or not any((home / "workspaces").rglob("submit-queue.jsonl"))
 

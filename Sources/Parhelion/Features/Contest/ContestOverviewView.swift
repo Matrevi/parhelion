@@ -154,12 +154,22 @@ struct ContestOverviewView: View {
                     icon: "trophy.fill",
                     accent: teamRank != nil ? .orange : .secondary
                 )
+                let denAth = snap.contest.denoisedAthWeighted ?? snap.contest.closingPotentialWeighted
+                let denValue: String = {
+                    if let se = snap.contest.denoisedAthWeightedSe, se > 0 {
+                        return String(format: "%.2f ± %.2f", denAth, se)
+                    }
+                    return String(format: "%.2f", denAth)
+                }()
+                let peakSuffix = snap.contest.contempPeakWeighted.map {
+                    lang.tr(String(format: " · 尾峰 %.2f", $0), String(format: " · Peak %.2f", $0))
+                } ?? ""
                 MetricTile(
-                    title: lang.tr("同代可恢复总分", "Closing Potential"),
-                    value: String(format: "%.2f", snap.contest.closingPotentialWeighted),
+                    title: lang.tr("消噪真实战力", "Denoised ATH"),
+                    value: denValue,
                     detail: lang.tr(
-                        String(format: "可追回 +%.2f%@", recov, maeText),
-                        String(format: "+%.2f recov%@", recov, maeText)
+                        String(format: "可追回 +%.2f%@%@", recov, peakSuffix, maeText),
+                        String(format: "+%.2f recov%@%@", recov, peakSuffix, maeText)
                     ),
                     icon: "sparkles",
                     accent: .purple
